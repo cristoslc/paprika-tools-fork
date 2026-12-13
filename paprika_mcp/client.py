@@ -70,11 +70,11 @@ class PaprikaClient:
     def _request(self, method: str, path: str, **kwargs) -> dict:
         """Make an authenticated request, retrying once on 401."""
         token = self._get_token()
+        kwargs.setdefault("timeout", 30)
         response = httpx.request(
             method,
             f"{BASE_URL}{path}",
             headers={"Authorization": f"Bearer {token}"},
-            timeout=30,
             **kwargs,
         )
         if response.status_code == 401:
@@ -84,7 +84,6 @@ class PaprikaClient:
                 method,
                 f"{BASE_URL}{path}",
                 headers={"Authorization": f"Bearer {token}"},
-                timeout=30,
                 **kwargs,
             )
         response.raise_for_status()
@@ -100,17 +99,20 @@ class PaprikaClient:
         """Return change counters for all Paprika resource types."""
         return self._request("GET", "/v2/sync/status/")["result"]
 
-    def list_recipes(self) -> list:
+    def list_recipes(self, timeout: float | None = None) -> list:
         """Return lightweight list of {uid, hash} pairs for all recipes."""
-        return self._request("GET", "/v2/sync/recipes/")["result"]
+        kwargs = {} if timeout is None else {"timeout": timeout}
+        return self._request("GET", "/v2/sync/recipes/", **kwargs)["result"]
 
-    def get_recipe(self, uid: str) -> dict:
+    def get_recipe(self, uid: str, timeout: float | None = None) -> dict:
         """Return full details for a single recipe by UID."""
-        return self._request("GET", f"/v2/sync/recipe/{uid}/")["result"]
+        kwargs = {} if timeout is None else {"timeout": timeout}
+        return self._request("GET", f"/v2/sync/recipe/{uid}/", **kwargs)["result"]
 
-    def list_categories(self) -> list:
+    def list_categories(self, timeout: float | None = None) -> list:
         """Return all recipe categories."""
-        return self._request("GET", "/v2/sync/categories/")["result"]
+        kwargs = {} if timeout is None else {"timeout": timeout}
+        return self._request("GET", "/v2/sync/categories/", **kwargs)["result"]
 
     def list_grocery_lists(self) -> list:
         """Return all grocery lists."""

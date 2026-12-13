@@ -2,6 +2,7 @@ from fastmcp import FastMCP
 
 from .client import PaprikaClient
 from .config import get_settings, token_cache_path
+from .recipe_index import RecipeIndex
 
 mcp = FastMCP("Paprika Recipe Manager")
 
@@ -15,6 +16,16 @@ def _client() -> PaprikaClient:
         password=settings.paprika_password,
         token_cache_path=token_cache_path(),
     )
+
+
+# One process-wide index. The stdio entrypoint starts its background warm-up;
+# tests and imports stay side-effect free until a tool is called.
+_recipe_index = RecipeIndex(_client)
+
+
+def start_recipe_index() -> None:
+    """Start the background recipe-index warm-up (called by stdio_server)."""
+    _recipe_index.start()
 
 
 @mcp.tool()
@@ -32,11 +43,65 @@ def get_sync_status() -> dict:
 def list_recipes() -> list[dict]:
     """List all recipes as lightweight {uid, hash} pairs.
 
-    Returns only uid and hash for each recipe — not full recipe data.
-    Use get_recipe(uid) to fetch complete details for a specific recipe.
-    The hash field can be used to detect changes without re-fetching unchanged recipes.
+    This is the sync/change-detection surface, not a browsing surface: it
+    returns only uid and hash for each recipe. Use search_recipes(query,
+    category) or list_recipes_summary() for name/category/timing data, and
+    get_recipe(uid) for full details. The hash detects changes; it is not a
+    stable id.
     """
     return _client().list_recipes()
+
+
+@mcp.tool()
+def search_recipes(
+    query: str | None = None,
+    category: str | None = None,
+    max_results: int = 10,
+) -> dict:
+    """Search the household recipe library and return actionable cards.
+
+    Use this instead of list_recipes + get_recipe when looking for recipes.
+    Matching is case-insensitive: every whitespace-separated query term must
+    appear in the recipe name, category names, ingredient text, or source.
+    `category` is an exact case-insensitive category name (see
+    list_categories); it can be combined with `query`. Trashed recipes are
+    excluded. At least one of query/category is required.
+
+    Each result card carries uid, name, categories, rating, total_time,
+    servings, difficulty, the first few ingredient lines, and source. Use
+    get_recipe(uid) for full directions. `total_matches` counts all matches;
+    `count` is how many cards are returned (capped by max_results, 1-50).
+
+    The index warms in the background after a server start. When `complete`
+    is false, `note` states how many recipes are indexed/pending and the
+    results may be incomplete — say so rather than treating them as the
+    whole library.
+    """
+    return _recipe_index.search(
+        query=query, category=category, max_results=max_results
+    )
+
+
+@mcp.tool()
+def list_recipes_summary(
+    category: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict:
+    """Browse recipe summaries (name, categories, timing) without N fetches.
+
+    Returns paginated summaries sorted by name: uid, name, categories,
+    rating, difficulty, prep/cook/total time, servings, source, and hash.
+    `category` is an exact case-insensitive category name. Trashed recipes
+    are excluded. Use get_recipe(uid) for ingredients and directions.
+
+    The index warms in the background after a server start. When `complete`
+    is false, `note` states how many recipes are indexed/pending and the
+    page may be incomplete.
+    """
+    return _recipe_index.list_summaries(
+        category=category, limit=limit, offset=offset
+    )
 
 
 @mcp.tool()
