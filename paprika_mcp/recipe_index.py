@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from collections import deque
@@ -95,6 +96,34 @@ SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
 CHECKPOINT_EVERY = 25
 
 logger = logging.getLogger(__name__)
+
+
+class _UtcFormatter(logging.Formatter):
+    """One line in the container log, stamped in UTC."""
+
+    converter = time.gmtime
+
+
+def _configure_log() -> None:
+    """Give this module's logger one handler on stderr.
+
+    Nothing in the image configures logging, so Python's default drops every
+    INFO record, and a line that is never printed cannot tell an operator
+    whether a start was cold or loaded a saved index. The handler belongs to
+    this logger alone; the settings of every other logger stay as they are.
+    """
+    if logger.handlers:
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(
+        _UtcFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s", "%Y-%m-%dT%H:%M:%SZ")
+    )
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+
+
+_configure_log()
 
 
 def _clean(value: object) -> object:
@@ -473,6 +502,10 @@ class RecipeIndex:
             return
         self._snapshot_seen = True
         if self._snapshot_path is None:
+            logger.info(
+                "recipe index keeps its index in memory only: %s is not a mounted directory",
+                SNAPSHOT_DIR,
+            )
             return
         try:
             saved = read_snapshot(self._snapshot_path)
@@ -485,6 +518,7 @@ class RecipeIndex:
             return
         if saved is None:
             self._snapshot_state = "absent"
+            logger.info("recipe index cold start: no saved index file; warming from Paprika")
             return
         self._recipes = saved["recipes"]
         self._snapshot_loaded = saved["complete"]
@@ -540,6 +574,10 @@ class RecipeIndex:
                         path.name, type(exc).__name__, exc,
                     )
                 return
+            if payload["complete"]:
+                logger.info(
+                    "recipe index snapshot written: %d recipes (complete index)", payload["count"]
+                )
             with self._lock:
                 self._saved_version = version
                 self._snapshot_state = "saved"
