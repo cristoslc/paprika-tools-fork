@@ -80,7 +80,9 @@ def search_recipes(
     results may be incomplete — say so rather than treating them as the
     whole library. After a restart the server first answers from its saved
     index (`index_source` is "snapshot") while it re-checks every recipe in
-    the background; `index_age_seconds` is how old that check is.
+    the background. `refreshed_at` is when the index was last compared with
+    Paprika (epoch seconds) and `snapshot_recipes` is how many recipes the
+    saved file supplied at start.
     """
     return _recipe_index.search(
         query=query, category=category, max_results=max_results

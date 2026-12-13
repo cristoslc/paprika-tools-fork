@@ -26,9 +26,15 @@ background thread then compares every uid/hash stub with what is saved and
 fetches only what is new or changed, and the file is rewritten whenever
 that changes the index. The file is optional by design: absent, damaged
 or unwritable means a cold start, which is what happened before the
-snapshot existed, and the state is reported in every search result
-(``snapshot``, ``index_source``, ``index_age_seconds``). It is written
-atomically with mode 600 and holds only the index's own summary fields.
+snapshot existed. The file states its format, its recipe count and
+whether it holds a complete index. A file whose format is unknown, whose
+count does not match its records or whose records are not index
+summaries is ignored whole. An incomplete file is loaded as a head
+start and always reported as not complete, and a cold warm-up saves
+its progress every 25 recipes. The state is reported in every search
+result (``snapshot``, ``index_source``, ``refreshed_at``,
+``snapshot_recipes``). The file is written atomically with mode 600 and
+holds only the index's own summary fields.
 """
 
 from __future__ import annotations
@@ -341,11 +347,16 @@ def read_snapshot(path: Path) -> dict | None:
         raise SnapshotError("the top level is not an object")
     if payload.get("format") != SNAPSHOT_FORMAT:
         raise SnapshotError(f"unknown format {payload.get('format')!r}")
+    count = payload.get("count")
     complete = payload.get("complete")
     verified_at = payload.get("verified_at")
     records = payload.get("recipes")
-    if not isinstance(complete, bool) or not isinstance(records, dict):
-        raise SnapshotError("missing the complete flag or the recipes object")
+    if not isinstance(records, dict):
+        raise SnapshotError("missing the recipes object")
+    if isinstance(count, bool) or not isinstance(count, int) or count != len(records):
+        raise SnapshotError("the stated recipe count does not match its records")
+    if not isinstance(complete, bool):
+        raise SnapshotError("missing the complete flag")
     if verified_at is not None and (
         isinstance(verified_at, bool) or not isinstance(verified_at, (int, float))
     ):
@@ -361,10 +372,12 @@ def read_snapshot(path: Path) -> dict | None:
 def snapshot_payload(recipes: dict[str, dict], *, complete: bool,
                       verified_at: float | None) -> dict:
     """What the snapshot file holds: the index's own summary fields plus the
-    change hash. The derived search text is left out and rebuilt on load."""
+    change hash, with the recipe count stated beside the records. The
+    derived search text is left out and rebuilt on load."""
     return {
         "format": SNAPSHOT_FORMAT,
         "complete": bool(complete),
+        "count": len(recipes),
         "verified_at": verified_at,
         "recipes": {
             uid: {key: value for key, value in summary.items()
@@ -438,7 +451,8 @@ class RecipeIndex:
         # is rewritten only when it differs from `_saved_version`.
         self._snapshot_seen = False
         self._snapshot_state = "disabled" if snapshot_path is None else "absent"
-        self._snapshot_complete = False
+        self._snapshot_loaded = False
+        self._snapshot_recipes = 0
         self._verified_at: float | None = None
         self._version = 0
         self._saved_version = 0
@@ -473,23 +487,26 @@ class RecipeIndex:
             self._snapshot_state = "absent"
             return
         self._recipes = saved["recipes"]
+        self._snapshot_loaded = saved["complete"]
+        self._snapshot_recipes = len(self._recipes)
         self._verified_at = saved["verified_at"]
-        self._snapshot_complete = saved["complete"]
         self._snapshot_state = "loaded" if saved["complete"] else "partial"
         # Counting the load as a change makes the first comparison with
         # Paprika rewrite the file once, so the saved check time follows the
         # restart even when no recipe changed.
         self._version += 1
         logger.info(
-            "recipe index snapshot loaded: %d recipes, complete=%s",
-            len(self._recipes), self._snapshot_complete,
+            "recipe index snapshot loaded: %d recipes, last checked at %s",
+            len(self._recipes), self._verified_at,
         )
 
     def _save_snapshot(self) -> None:
         """Write the snapshot when the index changed since the last save.
 
-        Never raises into a search: a save that fails is recorded in the
-        status and logged once.
+        A cold warm-up is saved as it goes and marked not complete, so a
+        later start can use it as a head start without mistaking it for a
+        whole index. Never raises into a search: a save that fails is
+        recorded in the status and logged once.
         """
         path = self._snapshot_path
         if path is None:
@@ -706,17 +723,14 @@ class RecipeIndex:
         # listed no work until its first stub refresh returns; an index
         # adopted from a complete snapshot has nothing to wait for.
         warming = self._worker is not None and (
-            pending > 0 or (not checked and not self._snapshot_complete)
+            pending > 0 or (not checked and not self._snapshot_loaded)
         )
         complete = (
-            (checked or self._snapshot_complete)
+            (checked or self._snapshot_loaded)
             and pending == 0
             and failed == 0
             and not warming
         )
-        age = None
-        if self._verified_at is not None:
-            age = max(0, int(self._wall_clock() - self._verified_at))
         return {
             "indexed": len(self._recipes),
             "pending": pending,
@@ -725,7 +739,8 @@ class RecipeIndex:
             "warming": warming,
             "last_error": self._last_error,
             "index_source": "live" if checked else "snapshot",
-            "index_age_seconds": age,
+            "refreshed_at": self._verified_at,
+            "snapshot_recipes": self._snapshot_recipes,
             "snapshot": self._snapshot_state,
         }
 
@@ -736,8 +751,8 @@ class RecipeIndex:
                 return (
                     "the saved recipe index could not be re-checked "
                     f"(last error: {status['last_error']}); it was last "
-                    f"checked {status['index_age_seconds']} s ago and may be "
-                    "out of date"
+                    f"checked at {status['refreshed_at']} (epoch seconds) and "
+                    "may be out of date"
                 )
             return None
         parts: list[str] = []
@@ -795,7 +810,8 @@ class RecipeIndex:
             "complete": status["complete"],
             "note": self._note(status),
             "index_source": status["index_source"],
-            "index_age_seconds": status["index_age_seconds"],
+            "refreshed_at": status["refreshed_at"],
+            "snapshot_recipes": status["snapshot_recipes"],
             "snapshot": status["snapshot"],
         }
 
@@ -825,6 +841,7 @@ class RecipeIndex:
             "complete": status["complete"],
             "note": self._note(status),
             "index_source": status["index_source"],
-            "index_age_seconds": status["index_age_seconds"],
+            "refreshed_at": status["refreshed_at"],
+            "snapshot_recipes": status["snapshot_recipes"],
             "snapshot": status["snapshot"],
         }
