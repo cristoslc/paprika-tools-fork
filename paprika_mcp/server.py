@@ -2,6 +2,7 @@ from fastmcp import FastMCP
 
 from .client import PaprikaClient
 from .config import get_settings, token_cache_path
+from . import planning
 from .recipe_index import RecipeIndex
 
 mcp = FastMCP("Paprika Recipe Manager")
@@ -160,14 +161,15 @@ def list_meal_plans(start_date: str | None = None, end_date: str | None = None) 
     """List meal plan entries, optionally filtered by date range.
 
     Returns meal entries with name, date, meal type, and optional recipe reference.
-    Each entry includes a human-readable meal_type_name field in addition to the
-    numeric type field (0=Breakfast, 1=Lunch, 2=Dinner, 3=Snack).
+    Soft-deleted entries are excluded. Each entry includes a human-readable
+    meal_type_name field in addition to the numeric type field
+    (0=Breakfast, 1=Lunch, 2=Dinner, 3=Snack).
 
     Args:
         start_date: Optional start date (YYYY-MM-DD) inclusive.
         end_date: Optional end date (YYYY-MM-DD) inclusive.
     """
-    meals = _client().list_meal_plans()
+    meals = planning.active(_client().list_meal_plans())
     if start_date or end_date:
         from datetime import date
 
@@ -196,9 +198,12 @@ def list_meal_plans(start_date: str | None = None, end_date: str | None = None) 
 def get_meals_for_date(date: str) -> list[dict]:
     """Get meal plan entries for a specific date (YYYY-MM-DD).
 
-    Returns meals scheduled on the given date with an added meal_type_name field.
+    Returns meals scheduled on the given date with an added meal_type_name
+    field. Soft-deleted entries are excluded. When more than one entry shares
+    a meal type on this date, all are returned: use the uid of the one you
+    mean when calling update_meal_plan_entry or delete_meal_plan_entry.
     """
-    meals = _client().list_meal_plans()
+    meals = planning.active(_client().list_meal_plans())
     filtered: list[dict] = []
     for meal in meals:
         meal_date = meal.get("date", "").split(" ")[0]
@@ -206,6 +211,343 @@ def get_meals_for_date(date: str) -> list[dict]:
             meal["meal_type_name"] = MEAL_TYPES.get(meal.get("type"), "Unknown")
             filtered.append(meal)
     return filtered
+
+
+# --- meal-plan and saved-menu write helpers ---
+# Safety rules for this shared household account: every write targets ONE
+# explicit uid (or creates one record), an ambiguous target returns its
+# candidates instead of a guess, and every successful write returns the
+# changed object so the caller can confirm what happened.
+
+def _meal_type_for(client: PaprikaClient, name: str | None) -> tuple[dict | None, dict | None]:
+    types = client.list_meal_types()
+    match, candidates = planning.resolve_meal_type(types, name)
+    if match is not None:
+        return match, None
+    available = sorted(str(t.get("name")) for t in planning.active(types))
+    if candidates:
+        return None, {
+            "error": "ambiguous_meal_type",
+            "requested": name,
+            "candidates": planning.meal_type_candidates(candidates),
+            "available": available,
+        }
+    return None, {
+        "error": "unknown_meal_type",
+        "requested": name,
+        "available": available,
+    }
+
+
+def _recipe_for(client: PaprikaClient, recipe_uid: str | None) -> tuple[dict | None, dict | None]:
+    uid = str(recipe_uid or "").strip()
+    if not uid:
+        return None, None
+    try:
+        recipe = client.get_recipe(uid)
+    except Exception as exc:
+        return None, {
+            "error": "recipe_lookup_failed",
+            "recipe_uid": uid,
+            "detail": type(exc).__name__,
+        }
+    if not recipe or recipe.get("in_trash"):
+        return None, {"error": "recipe_not_found", "recipe_uid": uid}
+    return recipe, None
+
+
+def _in_same_slot(meal: dict, meal_type: dict) -> bool:
+    type_uid = str(meal_type.get("uid") or "")
+    if type_uid and str(meal.get("type_uid") or "") == type_uid:
+        return True
+    return not meal.get("type_uid") and meal.get("type") == planning.meal_type_number(meal_type)
+
+
+@mcp.tool()
+def list_meal_types() -> list[dict]:
+    """List the account's meal types (Breakfast, Lunch, Dinner, Snacks, custom).
+
+    Use the `name` as the meal_type argument of the meal-plan write tools.
+    """
+    return planning.active(_client().list_meal_types())
+
+
+@mcp.tool()
+def create_meal_plan_entry(
+    date: str,
+    meal_type: str = "Dinner",
+    name: str | None = None,
+    recipe_uid: str | None = None,
+    order_flag: int | None = None,
+) -> dict:
+    """Create ONE meal plan entry and return the created entry.
+
+    Args:
+        date: YYYY-MM-DD.
+        meal_type: meal-type name from list_meal_types (default Dinner). An
+            ambiguous or unknown name returns candidates/available names and
+            creates nothing.
+        name: display name; omitted with recipe_uid uses the recipe's name.
+        recipe_uid: optional recipe to link (a text-only entry when omitted).
+        order_flag: optional display order; omitted uses the next free slot.
+    """
+    client = _client()
+    meal_type_record, error = _meal_type_for(client, meal_type)
+    if error is not None:
+        return error
+    recipe, error = _recipe_for(client, recipe_uid)
+    if error is not None:
+        return error
+    entry_name = (name or "").strip() or (
+        str(recipe.get("name") or "") if recipe is not None else ""
+    )
+    if not entry_name:
+        return {"error": "name_required", "detail": "give name or a valid recipe_uid"}
+    day = planning.parse_date(date)
+    linked_uid = str(recipe.get("uid")) if recipe is not None else None
+    if order_flag is None:
+        same_slot = [
+            m
+            for m in planning.active(client.list_meal_plans())
+            if str(m.get("date", "")).split(" ")[0] == day.isoformat()
+            and _in_same_slot(m, meal_type_record)
+        ]
+        order_flag = max((m.get("order_flag") or 0 for m in same_slot), default=-1) + 1
+    record = planning.create_meal_record(
+        date=date,
+        meal_type=meal_type_record,
+        name=entry_name,
+        recipe_uid=linked_uid,
+        order_flag=order_flag,
+    )
+    client.save_meal_plans([record])
+    return {"result": True, "meal": record}
+
+
+@mcp.tool()
+def update_meal_plan_entry(
+    uid: str,
+    date: str | None = None,
+    meal_type: str | None = None,
+    name: str | None = None,
+    recipe_uid: str | None = None,
+    clear_recipe: bool = False,
+    order_flag: int | None = None,
+) -> dict:
+    """Edit ONE meal plan entry by uid and return the changed entry.
+
+    Only the supplied fields change; the rest of the entry is preserved.
+    Args:
+        uid: the entry uid from list_meal_plans/get_meals_for_date.
+        date: new date (YYYY-MM-DD).
+        meal_type: new meal-type name (see list_meal_types).
+        name: new display name.
+        recipe_uid: new recipe to link; when name is omitted the linked
+            recipe's name is used.
+        clear_recipe: true to remove the recipe link (text-only entry).
+        order_flag: new display order.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(
+            planning.active(client.list_meal_plans()), uid, "meal plan entry"
+        )
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    meal_type_record = None
+    if meal_type:
+        meal_type_record, error = _meal_type_for(client, meal_type)
+        if error is not None:
+            return error
+    recipe = None
+    new_recipe_uid = planning.UNSET
+    if clear_recipe:
+        new_recipe_uid = None
+    elif recipe_uid:
+        recipe, error = _recipe_for(client, recipe_uid)
+        if error is not None:
+            return error
+        new_recipe_uid = str(recipe.get("uid")) if recipe is not None else None
+    new_name = name
+    if recipe is not None and name is None:
+        new_name = str(recipe.get("name") or "") or None
+    record = planning.update_meal_record(
+        existing,
+        date=date,
+        meal_type=meal_type_record,
+        name=new_name,
+        recipe_uid=new_recipe_uid,
+        order_flag=order_flag,
+    )
+    client.save_meal_plans([record])
+    return {"result": True, "meal": record}
+
+
+@mcp.tool()
+def delete_meal_plan_entry(uid: str) -> dict:
+    """Delete ONE meal plan entry by uid (soft delete) and return it.
+
+    The recipe itself is never touched. There is no bulk or by-filter delete.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(
+            planning.active(client.list_meal_plans()), uid, "meal plan entry"
+        )
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    record = planning.mark_deleted(existing)
+    client.save_meal_plans([record])
+    return {"result": True, "meal": record}
+
+
+@mcp.tool()
+def list_menus() -> list[dict]:
+    """List saved menus (uid, name, notes, days, order_flag)."""
+    return planning.active(_client().list_menus())
+
+
+@mcp.tool()
+def list_menu_items(menu_uid: str | None = None) -> list[dict]:
+    """List saved-menu items; `menu_uid` narrows to one menu.
+
+    Items carry uid, menu_uid, recipe_uid, name, day (one-based), order_flag,
+    type_uid, scale and is_ingredient.
+    """
+    items = planning.active(_client().list_menu_items())
+    if menu_uid is not None:
+        items = [i for i in items if str(i.get("menu_uid")) == str(menu_uid)]
+    return items
+
+
+@mcp.tool()
+def create_menu(name: str, days: int, notes: str = "", order_flag: int = 0) -> dict:
+    """Create ONE saved menu and return it.
+
+    A menu name that already exists (case-insensitive) creates nothing and
+    returns the existing candidates, because a duplicate name would make
+    later name-based references ambiguous.
+    """
+    client = _client()
+    duplicates = planning.duplicate_named(client.list_menus(), name)
+    if duplicates:
+        return {"error": "duplicate_menu_name", "name": name, "candidates": duplicates}
+    try:
+        menu = planning.create_menu_record(
+            name=name, days=days, notes=notes, order_flag=order_flag
+        )
+    except ValueError as exc:
+        return {"error": "invalid_menu", "detail": str(exc)}
+    client.save_menus([menu])
+    return {"result": True, "menu": menu}
+
+
+@mcp.tool()
+def rename_menu(uid: str, name: str) -> dict:
+    """Rename ONE saved menu by uid and return the changed menu.
+
+    A new name that already belongs to another menu returns candidates and
+    changes nothing.
+    """
+    client = _client()
+    menus = client.list_menus()
+    try:
+        existing = planning.find_by_uid(planning.active(menus), uid, "menu")
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    duplicates = planning.duplicate_named(menus, name, exclude_uid=uid)
+    if duplicates:
+        return {"error": "duplicate_menu_name", "name": name, "candidates": duplicates}
+    try:
+        record = planning.rename_menu_record(existing, name)
+    except ValueError as exc:
+        return {"error": "invalid_menu", "detail": str(exc)}
+    client.save_menus([record])
+    return {"result": True, "menu": record}
+
+
+@mcp.tool()
+def delete_menu(uid: str) -> dict:
+    """Delete ONE saved menu by uid (soft delete) and return it.
+
+    Only the menu record is deleted; its items are not bulk-deleted. There is
+    no bulk or by-filter delete.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(planning.active(client.list_menus()), uid, "menu")
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    record = planning.mark_deleted(existing)
+    client.save_menus([record])
+    return {"result": True, "menu": record}
+
+
+@mcp.tool()
+def add_menu_item(
+    menu_uid: str,
+    name: str,
+    day: int,
+    recipe_uid: str | None = None,
+    order_flag: int = 0,
+    type_uid: str = "",
+    scale: str | None = None,
+    is_ingredient: bool = False,
+) -> dict:
+    """Add ONE item to ONE saved menu and return the created item.
+
+    Args:
+        menu_uid: containing menu (must exist).
+        name: item display name.
+        day: one-based day within the menu.
+        recipe_uid: optional recipe to link (text-only when omitted).
+        order_flag: display order within the day.
+        type_uid: optional meal-type uid.
+        scale: optional serving scale.
+        is_ingredient: whether the entry is an ingredient.
+    """
+    client = _client()
+    try:
+        planning.find_by_uid(planning.active(client.list_menus()), menu_uid, "menu")
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    recipe, error = _recipe_for(client, recipe_uid)
+    if error is not None:
+        return error
+    linked_uid = str(recipe.get("uid")) if recipe is not None else None
+    try:
+        item = planning.create_menu_item_record(
+            menu_uid=str(menu_uid),
+            name=name,
+            day=day,
+            recipe_uid=linked_uid,
+            order_flag=order_flag,
+            type_uid=type_uid,
+            scale=scale,
+            is_ingredient=is_ingredient,
+        )
+    except ValueError as exc:
+        return {"error": "invalid_menu_item", "detail": str(exc)}
+    client.save_menu_items([item])
+    return {"result": True, "menu_item": item}
+
+
+@mcp.tool()
+def remove_menu_item(uid: str) -> dict:
+    """Remove ONE saved-menu item by uid (soft delete) and return it.
+
+    The recipe itself is never touched. There is no bulk or by-filter delete.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(
+            planning.active(client.list_menu_items()), uid, "menu item"
+        )
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    record = planning.mark_deleted(existing)
+    client.save_menu_items([record])
+    return {"result": True, "menu_item": record}
 
 
 @mcp.tool()

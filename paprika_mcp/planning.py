@@ -1,0 +1,217 @@
+"""Pure helpers for meal-plan and saved-menu writes.
+
+Paprika's sync API has no per-uid write endpoint for these resources. A
+create or update is a gzip-compressed JSON array POSTed to the collection
+(``/v2/sync/meals/``, ``/v2/sync/menus/``, ``/v2/sync/menuitems/``), and a
+delete is the same full record with ``deleted: true``. The API replaces the
+whole record, so an update must start from the current record and preserve
+fields the caller did not change.
+
+This module holds the record-shaping logic with no I/O, so it is testable
+with synthetic fixtures. The server layer does the lookups and the POSTs.
+"""
+
+from __future__ import annotations
+
+from datetime import date as Date
+from uuid import uuid4
+
+MEAL_TYPES = {0: "Breakfast", 1: "Lunch", 2: "Dinner", 3: "Snack"}
+UNSET = object()
+
+
+def new_uid() -> str:
+    return str(uuid4()).upper()
+
+
+def parse_date(value: str) -> Date:
+    """Parse YYYY-MM-DD (the time part of an existing value is ignored)."""
+    try:
+        return Date.fromisoformat(str(value).strip()[:10])
+    except ValueError:
+        raise ValueError(f"'{value}' is not a date; use YYYY-MM-DD.") from None
+
+
+def active(records: list[dict]) -> list[dict]:
+    """Drop soft-deleted records (Paprika omits the key when false)."""
+    return [record for record in records if not record.get("deleted")]
+
+
+def find_by_uid(records: list[dict], uid: str, kind: str) -> dict:
+    """Return exactly one record by uid or raise; never guess."""
+    matches = [r for r in records if str(r.get("uid")) == str(uid)]
+    if not matches:
+        raise ValueError(f"{kind} '{uid}' not found")
+    if len(matches) > 1:
+        raise ValueError(f"{kind} '{uid}' is ambiguous ({len(matches)} records)")
+    return matches[0]
+
+
+def resolve_meal_type(types: list[dict], name: str | None) -> tuple[dict | None, list[dict]]:
+    """Resolve a meal-type name to one record.
+
+    Returns ``(record, [])`` on a unique match. Returns ``(None, candidates)``
+    when more than one record matches (the caller must not guess), or
+    ``(None, [])`` when nothing matches. Exact case-insensitive names win;
+    otherwise a unique prefix match is accepted ("snack" -> "Snacks").
+    """
+    available = active(types)
+    wanted = (name or "Dinner").strip().casefold()
+    exact = [t for t in available if str(t.get("name", "")).casefold() == wanted]
+    if len(exact) == 1:
+        return exact[0], []
+    if len(exact) > 1:
+        return None, exact
+    prefix = [
+        t
+        for t in available
+        if str(t.get("name", "")).casefold().startswith(wanted)
+        or wanted.startswith(str(t.get("name", "")).casefold())
+    ]
+    if len(prefix) == 1:
+        return prefix[0], []
+    if len(prefix) > 1:
+        return None, prefix
+    return None, []
+
+
+def meal_type_number(meal_type: dict) -> int:
+    """The numeric `type` for a meal-type record (0 for custom types)."""
+    original = meal_type.get("original_type")
+    return original if isinstance(original, int) else 0
+
+
+def meal_type_candidates(types: list[dict]) -> list[dict]:
+    """Compact candidate view for an ambiguous meal-type error."""
+    return [
+        {"uid": t.get("uid"), "name": t.get("name")}
+        for t in types
+    ]
+
+
+def create_meal_record(
+    *,
+    date: str,
+    meal_type: dict,
+    name: str,
+    recipe_uid: str | None = None,
+    order_flag: int = 0,
+) -> dict:
+    day = parse_date(date)
+    return {
+        "uid": new_uid(),
+        "recipe_uid": recipe_uid,
+        "date": f"{day.isoformat()} 00:00:00",
+        "type": meal_type_number(meal_type),
+        "name": name,
+        "order_flag": order_flag,
+        "type_uid": str(meal_type.get("uid") or ""),
+        "scale": None,
+        "is_ingredient": False,
+        "deleted": False,
+    }
+
+
+def update_meal_record(
+    existing: dict,
+    *,
+    date: str | None = None,
+    meal_type: dict | None = None,
+    name: str | None = None,
+    recipe_uid: object = UNSET,
+    order_flag: int | None = None,
+) -> dict:
+    """Return a full replacement record with only the requested changes."""
+    record = dict(existing)
+    if date is not None:
+        record["date"] = f"{parse_date(date).isoformat()} 00:00:00"
+    if meal_type is not None:
+        record["type"] = meal_type_number(meal_type)
+        record["type_uid"] = str(meal_type.get("uid") or "")
+    if recipe_uid is not UNSET:
+        record["recipe_uid"] = recipe_uid
+    if name is not None:
+        record["name"] = name
+    if order_flag is not None:
+        record["order_flag"] = order_flag
+    record["deleted"] = False
+    return record
+
+
+def create_menu_record(
+    *,
+    name: str,
+    days: int,
+    notes: str = "",
+    order_flag: int = 0,
+) -> dict:
+    if not name.strip():
+        raise ValueError("menu name must not be empty")
+    if days < 1:
+        raise ValueError("days must be at least 1")
+    return {
+        "uid": new_uid(),
+        "name": name,
+        "notes": notes,
+        "days": days,
+        "order_flag": order_flag,
+        "deleted": False,
+    }
+
+
+def rename_menu_record(existing: dict, name: str) -> dict:
+    if not name.strip():
+        raise ValueError("menu name must not be empty")
+    record = dict(existing)
+    record["name"] = name
+    record["deleted"] = False
+    return record
+
+
+def create_menu_item_record(
+    *,
+    menu_uid: str,
+    name: str,
+    day: int,
+    recipe_uid: str | None = None,
+    order_flag: int = 0,
+    type_uid: str = "",
+    scale: str | None = None,
+    is_ingredient: bool = False,
+) -> dict:
+    if not name.strip():
+        raise ValueError("menu item name must not be empty")
+    if day < 1:
+        raise ValueError("day must be at least 1")
+    return {
+        "uid": new_uid(),
+        "menu_uid": menu_uid,
+        "recipe_uid": recipe_uid,
+        "name": name,
+        "day": day,
+        "order_flag": order_flag,
+        "type_uid": type_uid,
+        "scale": scale,
+        "is_ingredient": is_ingredient,
+        "deleted": False,
+    }
+
+
+def mark_deleted(record: dict) -> dict:
+    """Soft delete: the API removes the record from active reads."""
+    deleted = dict(record)
+    deleted["deleted"] = True
+    return deleted
+
+
+def duplicate_named(
+    records: list[dict], name: str, *, exclude_uid: str | None = None
+) -> list[dict]:
+    """Active records whose name equals ``name`` (case-insensitive)."""
+    wanted = name.strip().casefold()
+    return [
+        record
+        for record in active(records)
+        if str(record.get("name", "")).casefold() == wanted
+        and str(record.get("uid")) != str(exclude_uid)
+    ]

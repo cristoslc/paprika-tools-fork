@@ -93,6 +93,11 @@ class PaprikaClient:
             content = gzip.decompress(content)
         return json.loads(content)
 
+    def _post_gzip_array(self, path: str, items: list[dict]) -> dict:
+        """POST a gzip-compressed JSON array as Paprika multipart data."""
+        payload = gzip.compress(json.dumps(items).encode("utf-8"))
+        return self._request("POST", path, files={"data": ("data", payload)})
+
     # --- Public API methods ---
 
     def get_sync_status(self) -> dict:
@@ -125,6 +130,95 @@ class PaprikaClient:
     def list_meal_plans(self) -> list:
         """Return all meal plan entries."""
         return self._request("GET", "/v2/sync/meals/")["result"]
+
+    def list_meal_types(self) -> list:
+        """Return the account's meal types (built-in and custom)."""
+        return self._request("GET", "/v2/sync/mealtypes/")["result"]
+
+    def save_meal_plans(self, meals: list[dict]) -> dict:
+        """Create, update or soft-delete meal plan entries.
+
+        Each dict must be a complete record: Paprika replaces the whole entry.
+        Set ``deleted: True`` to remove it from the plan.
+        """
+        if not meals:
+            return {"result": True}
+        response = self._post_gzip_array("/v2/sync/meals/", meals)
+        if response.get("result") is not True:
+            raise RuntimeError(f"Paprika did not accept the meal plan change: {response!r}")
+        return response
+
+    def list_menus(self) -> list:
+        """Return all saved menus."""
+        return self._request("GET", "/v2/sync/menus/")["result"]
+
+    def save_menus(self, menus: list[dict]) -> dict:
+        """Create, update or soft-delete saved menus (full records)."""
+        if not menus:
+            return {"result": True}
+        response = self._post_gzip_array("/v2/sync/menus/", menus)
+        if response.get("result") is not True:
+            raise RuntimeError(f"Paprika did not accept the menu change: {response!r}")
+        return response
+
+    def list_menu_items(self) -> list:
+        """Return all items across all saved menus."""
+        return self._request("GET", "/v2/sync/menuitems/")["result"]
+
+    def save_menu_items(self, items: list[dict]) -> dict:
+        """Create, update or soft-delete saved-menu items (full records)."""
+        if not items:
+            return {"result": True}
+        response = self._post_gzip_array("/v2/sync/menuitems/", items)
+        if response.get("result") is not True:
+            raise RuntimeError(f"Paprika did not accept the menu item change: {response!r}")
+        return response
+
+    def create_menu(
+        self,
+        name: str,
+        days: int,
+        notes: str = "",
+        order_flag: int = 0,
+    ) -> dict:
+        """Create a saved menu and return the response plus the new record."""
+        menu = {
+            "uid": str(uuid.uuid4()).upper(),
+            "name": name,
+            "notes": notes,
+            "days": days,
+            "order_flag": order_flag,
+            "deleted": False,
+        }
+        response = self.save_menus([menu])
+        return {"result": response.get("result"), "menu": menu}
+
+    def create_menu_item(
+        self,
+        menu_uid: str,
+        name: str,
+        day: int,
+        recipe_uid: str | None = None,
+        order_flag: int = 0,
+        type_uid: str = "",
+        scale: str | None = None,
+        is_ingredient: bool = False,
+    ) -> dict:
+        """Create a saved-menu item and return the response plus the record."""
+        item = {
+            "uid": str(uuid.uuid4()).upper(),
+            "menu_uid": menu_uid,
+            "recipe_uid": recipe_uid,
+            "name": name,
+            "day": day,
+            "order_flag": order_flag,
+            "type_uid": type_uid,
+            "scale": scale,
+            "is_ingredient": is_ingredient,
+            "deleted": False,
+        }
+        response = self.save_menu_items([item])
+        return {"result": response.get("result"), "menu_item": item}
 
     def create_grocery_item(
         self,
