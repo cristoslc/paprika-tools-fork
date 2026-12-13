@@ -57,7 +57,11 @@ def resolve_meal_type(types: list[dict], name: str | None) -> tuple[dict | None,
     """
     available = active(types)
     wanted = (name or "Dinner").strip().casefold()
-    exact = [t for t in available if str(t.get("name", "")).casefold() == wanted]
+
+    def type_name(record: dict) -> str:
+        return str(record.get("name", "")).strip().casefold()
+
+    exact = [t for t in available if type_name(t) == wanted]
     if len(exact) == 1:
         return exact[0], []
     if len(exact) > 1:
@@ -65,8 +69,7 @@ def resolve_meal_type(types: list[dict], name: str | None) -> tuple[dict | None,
     prefix = [
         t
         for t in available
-        if str(t.get("name", "")).casefold().startswith(wanted)
-        or wanted.startswith(str(t.get("name", "")).casefold())
+        if type_name(t).startswith(wanted) or wanted.startswith(type_name(t))
     ]
     if len(prefix) == 1:
         return prefix[0], []
@@ -151,7 +154,7 @@ def create_menu_record(
         raise ValueError("days must be at least 1")
     return {
         "uid": new_uid(),
-        "name": name,
+        "name": name.strip(),
         "notes": notes,
         "days": days,
         "order_flag": order_flag,
@@ -163,7 +166,7 @@ def rename_menu_record(existing: dict, name: str) -> dict:
     if not name.strip():
         raise ValueError("menu name must not be empty")
     record = dict(existing)
-    record["name"] = name
+    record["name"] = name.strip()
     record["deleted"] = False
     return record
 
@@ -187,7 +190,7 @@ def create_menu_item_record(
         "uid": new_uid(),
         "menu_uid": menu_uid,
         "recipe_uid": recipe_uid,
-        "name": name,
+        "name": name.strip(),
         "day": day,
         "order_flag": order_flag,
         "type_uid": type_uid,
@@ -212,6 +215,6 @@ def duplicate_named(
     return [
         record
         for record in active(records)
-        if str(record.get("name", "")).casefold() == wanted
+        if str(record.get("name", "")).strip().casefold() == wanted
         and str(record.get("uid")) != str(exclude_uid)
     ]
