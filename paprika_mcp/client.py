@@ -1,6 +1,8 @@
 import base64
 import gzip
 import json
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -8,6 +10,47 @@ from typing import Optional
 import httpx
 
 BASE_URL = "https://www.paprikaapp.com/api"
+
+# Paprika limits requests per account. Measured 2026-12-13 on the household
+# account: about ten requests are served quickly, then later ones stall; 50
+# unpaced sequential reads took 124 s with four read timeouts, and running
+# requests concurrently was slower still. Every request this process sends
+# shares one pacer, so the index warm-up and the write tools cannot burst
+# against each other or against the household's own app.
+MIN_REQUEST_INTERVAL_SECONDS = 1.5
+RETRY_BACKOFF_SECONDS = 2.0
+
+_pace_lock = threading.Lock()
+_next_request_at = 0.0
+
+
+def _pace() -> None:
+    """Wait until the previous request started long enough ago."""
+    global _next_request_at
+    with _pace_lock:
+        now = time.monotonic()
+        wait = _next_request_at - now
+        if wait > 0:
+            time.sleep(wait)
+            now = time.monotonic()
+        _next_request_at = now + MIN_REQUEST_INTERVAL_SECONDS
+
+
+def _send(method: str, url: str, headers: dict, **kwargs):
+    """Send one paced request, retried once on a transport timeout.
+
+    The retry repeats the SAME request. Paprika writes are upserts keyed by
+    the record uid, so repeating a write whose response was lost cannot
+    create a duplicate record.
+    """
+    for attempt in (1, 2):
+        _pace()
+        try:
+            return httpx.request(method, url, headers=headers, **kwargs)
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt == 2:
+                raise
+            time.sleep(RETRY_BACKOFF_SECONDS)
 
 
 class PaprikaClient:
@@ -71,19 +114,19 @@ class PaprikaClient:
         """Make an authenticated request, retrying once on 401."""
         token = self._get_token()
         kwargs.setdefault("timeout", 30)
-        response = httpx.request(
+        response = _send(
             method,
             f"{BASE_URL}{path}",
-            headers={"Authorization": f"Bearer {token}"},
+            {"Authorization": f"Bearer {token}"},
             **kwargs,
         )
         if response.status_code == 401:
             self._token = None
             token = self._authenticate()
-            response = httpx.request(
+            response = _send(
                 method,
                 f"{BASE_URL}{path}",
-                headers={"Authorization": f"Bearer {token}"},
+                {"Authorization": f"Bearer {token}"},
                 **kwargs,
             )
         response.raise_for_status()
