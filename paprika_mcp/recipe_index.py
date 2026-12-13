@@ -19,16 +19,27 @@ calls never wait for the warm-up: they read the current snapshot and
 report ``indexed`` / ``pending`` / ``complete`` so a partial answer is
 explicit and is never mistaken for a complete one.
 
-The index is memory-only by design. The ToolHive stdio workload has no
-persistent volume, so a container recreate re-warms in the background;
-the container is long-lived (days), which amortizes the one warm-up.
+The index also keeps a snapshot file on a named Docker volume (ruling
+2026-12-13: a half-hour half-blind window after every recreate is not
+usable). At start the saved summaries are loaded and searched at once; the
+background thread then compares every uid/hash stub with what is saved and
+fetches only what is new or changed, and the file is rewritten whenever
+that changes the index. The file is optional by design: absent, damaged
+or unwritable means a cold start, which is what happened before the
+snapshot existed, and the state is reported in every search result
+(``snapshot``, ``index_source``, ``index_age_seconds``). It is written
+atomically with mode 600 and holds only the index's own summary fields.
 """
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import threading
 import time
 from collections import deque
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:  # pragma: no cover - typing only; keeps the module stdlib-only
@@ -63,6 +74,21 @@ FAILED_RETRY_SECONDS = 900.0
 MAX_RESULTS = 50
 MAX_SUMMARY_LIMIT = 200
 INGREDIENT_PREVIEW = 5
+
+# --- the saved snapshot between process starts ---
+
+# Where the workload sees its named Docker volume (the CANON `volume` in the
+# deploy's reconcile script mounts it there). Nothing mounted, or not
+# writable: the index warms from Paprika as before.
+SNAPSHOT_DIR = Path("/var/lib/paprika-mcp")
+SNAPSHOT_FILENAME = "recipe-index.json"
+SNAPSHOT_FORMAT = 1
+SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
+# Recipes fetched between progress saves during a cold warm-up, so a restart
+# part-way resumes from the recipes already fetched instead of starting over.
+CHECKPOINT_EVERY = 25
+
+logger = logging.getLogger(__name__)
 
 
 def _clean(value: object) -> object:
@@ -117,14 +143,9 @@ def summarize_recipe(
     summary["hash"] = stub_hash if stub_hash is not None else recipe.get("hash")
     ingredients = str(recipe.get("ingredients") or "")
     summary["_ingredients"] = ingredients
-    summary["_search_text"] = "\n".join(
-        (
-            str(recipe.get("name") or ""),
-            " ".join(summary["categories"]),
-            str(recipe.get("source") or ""),
-            ingredients,
-        )
-    ).casefold()
+    summary["_search_text"] = _search_text(
+        summary["name"], summary["categories"], summary["source"], ingredients
+    )
     return summary
 
 
@@ -242,11 +263,146 @@ def list_recipe_summaries(
     return [public_summary(summary) for summary in matches[offset:offset + limit]], len(matches)
 
 
+class SnapshotError(ValueError):
+    """The snapshot file exists but cannot be trusted (damaged, unreadable,
+    an unknown format or a record that is not an index summary). Nothing
+    from the file is used; the index warms from Paprika instead."""
+
+
+def snapshot_path(directory: Path = SNAPSHOT_DIR) -> Path | None:
+    """The snapshot file inside ``directory``, or None when nothing is
+    mounted there (then the index stays memory-only)."""
+    return directory / SNAPSHOT_FILENAME if directory.is_dir() else None
+
+
+def _search_text(name: object, categories: list[str], source: object,
+                 ingredients: str) -> str:
+    return "\n".join(
+        (str(name or ""), " ".join(categories), str(source or ""), ingredients)
+    ).casefold()
+
+
+def _restore_summary(uid: str, record: object) -> dict:
+    """Rebuild one index summary from its saved record.
+
+    Strict on purpose: a record that is not exactly a summary (unknown or
+    missing fields, wrong types, a uid that disagrees with its key) makes the
+    whole file untrusted rather than half-serving it.
+    """
+    allowed = set(SUMMARY_FIELDS) | {"hash", "_ingredients"}
+    if not isinstance(record, dict):
+        raise SnapshotError(f"record {uid} is not an object")
+    if set(record) != allowed:
+        raise SnapshotError(f"record {uid} does not carry exactly the index fields")
+    for key in SUMMARY_FIELDS:
+        value = record[key]
+        if key == "categories":
+            if not isinstance(value, list) or not all(
+                isinstance(item, str) for item in value
+            ):
+                raise SnapshotError(f"record {uid}: categories is not a list of names")
+        elif not isinstance(value, (str, int, float)) and value is not None:
+            raise SnapshotError(f"record {uid}: {key} is not a scalar")
+    if record["uid"] != uid:
+        raise SnapshotError(f"record {uid}: its uid field disagrees with the key")
+    if record["hash"] is not None and not isinstance(record["hash"], str):
+        raise SnapshotError(f"record {uid}: hash is not a string")
+    if not isinstance(record["_ingredients"], str):
+        raise SnapshotError(f"record {uid}: ingredients is not text")
+    summary = {key: record[key] for key in SUMMARY_FIELDS}
+    summary["hash"] = record["hash"]
+    summary["_ingredients"] = record["_ingredients"]
+    summary["_search_text"] = _search_text(
+        summary["name"], summary["categories"], summary["source"],
+        summary["_ingredients"],
+    )
+    return summary
+
+
+def read_snapshot(path: Path) -> dict | None:
+    """The saved index: ``recipes`` (uid to summary), ``complete`` and
+    ``verified_at`` (epoch seconds, or None). None when there is no file.
+
+    Raises SnapshotError when a file is there but cannot be trusted.
+    """
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SnapshotError(f"cannot read {path.name}: {type(exc).__name__}") from exc
+    if len(raw) > SNAPSHOT_MAX_BYTES:
+        raise SnapshotError("file is larger than any recipe index can be")
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise SnapshotError(f"not valid JSON ({type(exc).__name__})") from exc
+    if not isinstance(payload, dict):
+        raise SnapshotError("the top level is not an object")
+    if payload.get("format") != SNAPSHOT_FORMAT:
+        raise SnapshotError(f"unknown format {payload.get('format')!r}")
+    complete = payload.get("complete")
+    verified_at = payload.get("verified_at")
+    records = payload.get("recipes")
+    if not isinstance(complete, bool) or not isinstance(records, dict):
+        raise SnapshotError("missing the complete flag or the recipes object")
+    if verified_at is not None and (
+        isinstance(verified_at, bool) or not isinstance(verified_at, (int, float))
+    ):
+        raise SnapshotError("verified_at is not a time")
+    recipes = {}
+    for uid, record in records.items():
+        if not isinstance(uid, str) or not uid:
+            raise SnapshotError("a recipe key is not a uid")
+        recipes[uid] = _restore_summary(uid, record)
+    return {"recipes": recipes, "complete": complete, "verified_at": verified_at}
+
+
+def snapshot_payload(recipes: dict[str, dict], *, complete: bool,
+                      verified_at: float | None) -> dict:
+    """What the snapshot file holds: the index's own summary fields plus the
+    change hash. The derived search text is left out and rebuilt on load."""
+    return {
+        "format": SNAPSHOT_FORMAT,
+        "complete": bool(complete),
+        "verified_at": verified_at,
+        "recipes": {
+            uid: {key: value for key, value in summary.items()
+                  if key != "_search_text"}
+            for uid, summary in recipes.items()
+        },
+    }
+
+
+def write_snapshot(path: Path, payload: dict) -> None:
+    """Replace the snapshot file atomically, readable by its owner only.
+
+    The new bytes go to a temporary name first and then take the real name in
+    one step, so a crash can leave the file missing or whole, never torn.
+    """
+    data = json.dumps(payload, separators=(",", ":")).encode()
+    temporary = path.with_name(path.name + ".tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None  # the handle owns the descriptor from here on
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        if fd is not None:
+            os.close(fd)
+    os.replace(temporary, path)
+
+
 class RecipeIndex:
-    """Background-warmed, memory-only recipe index.
+    """Background-refreshed recipe index with an optional saved snapshot.
 
     ``client_factory`` is injected so tests can supply a fake client. The
     index never blocks a search on the warm-up; it reports coverage instead.
+    ``snapshot_path`` is where the index is saved between process starts;
+    None keeps the index memory-only.
     """
 
     def __init__(
@@ -255,11 +411,16 @@ class RecipeIndex:
         *,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[], None] = time.sleep,
+        wall_clock: Callable[[], float] = time.time,
+        snapshot_path: Path | None = None,
     ) -> None:
         self._client_factory = client_factory
         self._clock = clock
         self._sleep = sleep
+        self._wall_clock = wall_clock
+        self._snapshot_path = snapshot_path
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()
         self._client: PaprikaClient | None = None
         self._recipes: dict[str, dict] = {}
         self._stub_hashes: dict[str, str | None] = {}
@@ -273,13 +434,98 @@ class RecipeIndex:
         self._refreshing = False
         self._stubs_checked_at: float | None = None
         self._last_error: str | None = None
+        # Snapshot bookkeeping. `_version` counts content changes; the file
+        # is rewritten only when it differs from `_saved_version`.
+        self._snapshot_seen = False
+        self._snapshot_state = "disabled" if snapshot_path is None else "absent"
+        self._snapshot_complete = False
+        self._verified_at: float | None = None
+        self._version = 0
+        self._saved_version = 0
+        self._fetched_since_save = 0
 
     # --- lifecycle ---
 
     def start(self) -> None:
-        """Start the one-time background warm-up (idempotent)."""
+        """Load any saved snapshot, then start the background refresh
+        (idempotent)."""
         with self._lock:
+            self._load_snapshot_locked()
             self._ensure_worker_locked()
+
+    def _load_snapshot_locked(self) -> None:
+        """Once per process: adopt the saved index, or note why not."""
+        if self._snapshot_seen:
+            return
+        self._snapshot_seen = True
+        if self._snapshot_path is None:
+            return
+        try:
+            saved = read_snapshot(self._snapshot_path)
+        except SnapshotError as exc:
+            self._snapshot_state = "corrupt"
+            logger.warning(
+                "recipe index snapshot %s was ignored (%s); warming from Paprika",
+                self._snapshot_path.name, exc,
+            )
+            return
+        if saved is None:
+            self._snapshot_state = "absent"
+            return
+        self._recipes = saved["recipes"]
+        self._verified_at = saved["verified_at"]
+        self._snapshot_complete = saved["complete"]
+        self._snapshot_state = "loaded" if saved["complete"] else "partial"
+        # Counting the load as a change makes the first comparison with
+        # Paprika rewrite the file once, so the saved check time follows the
+        # restart even when no recipe changed.
+        self._version += 1
+        logger.info(
+            "recipe index snapshot loaded: %d recipes, complete=%s",
+            len(self._recipes), self._snapshot_complete,
+        )
+
+    def _save_snapshot(self) -> None:
+        """Write the snapshot when the index changed since the last save.
+
+        Never raises into a search: a save that fails is recorded in the
+        status and logged once.
+        """
+        path = self._snapshot_path
+        if path is None:
+            return
+        with self._save_lock:
+            with self._lock:
+                version = self._version
+                if version == self._saved_version:
+                    return
+                payload = snapshot_payload(
+                    self._recipes,
+                    complete=(
+                        self._stubs_checked_at is not None
+                        and not self._queue
+                        and self._in_flight is None
+                        and not self._failed
+                    ),
+                    verified_at=self._verified_at,
+                )
+                self._fetched_since_save = 0
+            try:
+                write_snapshot(path, payload)
+            except OSError as exc:
+                with self._lock:
+                    first_failure = self._snapshot_state != "unwritable"
+                    self._snapshot_state = "unwritable"
+                if first_failure:
+                    logger.warning(
+                        "recipe index snapshot %s could not be written (%s: %s); "
+                        "the index stays in memory and a restart warms again",
+                        path.name, type(exc).__name__, exc,
+                    )
+                return
+            with self._lock:
+                self._saved_version = version
+                self._snapshot_state = "saved"
 
     def _ensure_worker_locked(self) -> None:
         """Start a worker if work is queued and none is alive.
@@ -315,7 +561,9 @@ class RecipeIndex:
 
         One cheap list call per TTL; never raises into a search. On failure
         the previous snapshot stays readable and the error is reported in
-        the status note.
+        the status note. When the comparison leaves nothing to fetch, the
+        snapshot is saved right away, so a removal or the start-up rewrite
+        reaches the file without waiting for a fetch.
         """
         now = self._clock()
         with self._lock:
@@ -354,8 +602,11 @@ class RecipeIndex:
         now = self._clock()
         with self._lock:
             self._category_names_by_uid = category_names
-            for uid in [uid for uid in self._recipes if uid not in stub_hashes]:
+            vanished = [uid for uid in self._recipes if uid not in stub_hashes]
+            for uid in vanished:
                 del self._recipes[uid]
+            if vanished:
+                self._version += 1
             self._stub_hashes = stub_hashes
             queued = set(self._queue)
             if self._in_flight:
@@ -373,9 +624,12 @@ class RecipeIndex:
                     continue
                 self._queue.append(uid)
             self._stubs_checked_at = now
+            self._verified_at = self._wall_clock()
             self._refreshing = False
             if self._queue:
                 self._ensure_worker_locked()
+                return True
+        self._save_snapshot()
         return True
 
     # --- warm worker ---
@@ -400,7 +654,7 @@ class RecipeIndex:
             with self._lock:
                 if not self._queue:
                     self._worker = None
-                    return
+                    break
                 uid = self._queue.popleft()
                 self._in_flight = uid
                 stub_hash = self._stub_hashes.get(uid)
@@ -428,24 +682,41 @@ class RecipeIndex:
                 self._failed.pop(uid, None)
                 if uid in self._stub_hashes:
                     self._recipes[uid] = summary
+                    self._version += 1
                 self._last_error = None
+                self._fetched_since_save += 1
+                checkpoint = self._fetched_since_save >= CHECKPOINT_EVERY
+            if checkpoint:
+                # A cold warm-up saves its progress, so a restart part-way
+                # resumes from the recipes already fetched.
+                self._save_snapshot()
             elapsed = self._clock() - started
             self._sleep(max(0.0, FETCH_INTERVAL_SECONDS - elapsed))
+
+        # Nothing left to fetch: save whatever was verified, complete or not.
+        self._save_snapshot()
 
     # --- read side ---
 
     def _status_locked(self) -> dict:
         pending = len(self._queue) + (1 if self._in_flight else 0)
         failed = len(self._failed)
+        checked = self._stubs_checked_at is not None
+        # Warming means fetch work is queued or in flight. A cold start has
+        # listed no work until its first stub refresh returns; an index
+        # adopted from a complete snapshot has nothing to wait for.
         warming = self._worker is not None and (
-            self._stubs_checked_at is None or pending > 0
+            pending > 0 or (not checked and not self._snapshot_complete)
         )
         complete = (
-            self._stubs_checked_at is not None
+            (checked or self._snapshot_complete)
             and pending == 0
             and failed == 0
             and not warming
         )
+        age = None
+        if self._verified_at is not None:
+            age = max(0, int(self._wall_clock() - self._verified_at))
         return {
             "indexed": len(self._recipes),
             "pending": pending,
@@ -453,11 +724,21 @@ class RecipeIndex:
             "complete": complete,
             "warming": warming,
             "last_error": self._last_error,
+            "index_source": "live" if checked else "snapshot",
+            "index_age_seconds": age,
+            "snapshot": self._snapshot_state,
         }
 
     @staticmethod
     def _note(status: dict) -> str | None:
         if status["complete"]:
+            if status["index_source"] == "snapshot" and status["last_error"]:
+                return (
+                    "the saved recipe index could not be re-checked "
+                    f"(last error: {status['last_error']}); it was last "
+                    f"checked {status['index_age_seconds']} s ago and may be "
+                    "out of date"
+                )
             return None
         parts: list[str] = []
         if status["pending"] == 0 and status["failed"]:
@@ -513,6 +794,9 @@ class RecipeIndex:
             "failed": status["failed"],
             "complete": status["complete"],
             "note": self._note(status),
+            "index_source": status["index_source"],
+            "index_age_seconds": status["index_age_seconds"],
+            "snapshot": status["snapshot"],
         }
 
     def list_summaries(
@@ -540,4 +824,7 @@ class RecipeIndex:
             "failed": status["failed"],
             "complete": status["complete"],
             "note": self._note(status),
+            "index_source": status["index_source"],
+            "index_age_seconds": status["index_age_seconds"],
+            "snapshot": status["snapshot"],
         }

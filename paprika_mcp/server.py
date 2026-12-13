@@ -3,7 +3,7 @@ from fastmcp import FastMCP
 from .client import PaprikaClient
 from .config import get_settings, token_cache_path
 from . import planning
-from .recipe_index import RecipeIndex
+from .recipe_index import RecipeIndex, snapshot_path
 
 mcp = FastMCP("Paprika Recipe Manager")
 
@@ -19,9 +19,11 @@ def _client() -> PaprikaClient:
     )
 
 
-# One process-wide index. The stdio entrypoint starts its background warm-up;
-# tests and imports stay side-effect free until a tool is called.
-_recipe_index = RecipeIndex(_client)
+# One process-wide index. The stdio entrypoint loads any saved snapshot and
+# starts its background refresh; tests and imports stay side-effect free
+# until a tool is called. With no mounted volume there is no snapshot path
+# and the index stays memory-only.
+_recipe_index = RecipeIndex(_client, snapshot_path=snapshot_path())
 
 
 def start_recipe_index() -> None:
@@ -76,7 +78,9 @@ def search_recipes(
     The index warms in the background after a server start. When `complete`
     is false, `note` states how many recipes are indexed/pending and the
     results may be incomplete — say so rather than treating them as the
-    whole library.
+    whole library. After a restart the server first answers from its saved
+    index (`index_source` is "snapshot") while it re-checks every recipe in
+    the background; `index_age_seconds` is how old that check is.
     """
     return _recipe_index.search(
         query=query, category=category, max_results=max_results
@@ -98,7 +102,9 @@ def list_recipes_summary(
 
     The index warms in the background after a server start. When `complete`
     is false, `note` states how many recipes are indexed/pending and the
-    page may be incomplete.
+    page may be incomplete. After a restart the server first answers from
+    its saved index (`index_source` is "snapshot") while it re-checks every
+    recipe in the background.
     """
     return _recipe_index.list_summaries(
         category=category, limit=limit, offset=offset
