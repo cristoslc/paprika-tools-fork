@@ -7,8 +7,6 @@ from .recipe_index import RecipeIndex, snapshot_path
 
 mcp = FastMCP("Paprika Recipe Manager")
 
-MEAL_TYPES = {0: "Breakfast", 1: "Lunch", 2: "Dinner", 3: "Snack"}
-
 
 def _client() -> PaprikaClient:
     settings = get_settings()
@@ -168,14 +166,17 @@ def list_meal_plans(start_date: str | None = None, end_date: str | None = None) 
 
     Returns meal entries with name, date, meal type, and optional recipe reference.
     Soft-deleted entries are excluded. Each entry includes a human-readable
-    meal_type_name field in addition to the numeric type field
-    (0=Breakfast, 1=Lunch, 2=Dinner, 3=Snack).
+    meal_type_name field, taken from the account's meal types (see
+    list_meal_types) so custom types are named correctly; the numeric type
+    field cannot tell a custom type from Breakfast.
 
     Args:
         start_date: Optional start date (YYYY-MM-DD) inclusive.
         end_date: Optional end date (YYYY-MM-DD) inclusive.
     """
-    meals = planning.active(_client().list_meal_plans())
+    client = _client()
+    meals = planning.active(client.list_meal_plans())
+    names_by_uid = planning.meal_type_names(client.list_meal_types())
     if start_date or end_date:
         from datetime import date
 
@@ -196,7 +197,7 @@ def list_meal_plans(start_date: str | None = None, end_date: str | None = None) 
             filtered.append(meal)
         meals = filtered
     for meal in meals:
-        meal["meal_type_name"] = MEAL_TYPES.get(meal.get("type"), "Unknown")
+        meal["meal_type_name"] = planning.meal_type_label(meal, names_by_uid)
     return meals
 
 
@@ -205,16 +206,20 @@ def get_meals_for_date(date: str) -> list[dict]:
     """Get meal plan entries for a specific date (YYYY-MM-DD).
 
     Returns meals scheduled on the given date with an added meal_type_name
-    field. Soft-deleted entries are excluded. When more than one entry shares
-    a meal type on this date, all are returned: use the uid of the one you
-    mean when calling update_meal_plan_entry or delete_meal_plan_entry.
+    field, taken from the account's meal types so custom types are named
+    correctly. Soft-deleted entries are excluded. When more than one entry
+    shares a meal type on this date, all are returned: use the uid of the
+    one you mean when calling update_meal_plan_entry or
+    delete_meal_plan_entry.
     """
-    meals = planning.active(_client().list_meal_plans())
+    client = _client()
+    meals = planning.active(client.list_meal_plans())
+    names_by_uid = planning.meal_type_names(client.list_meal_types())
     filtered: list[dict] = []
     for meal in meals:
         meal_date = meal.get("date", "").split(" ")[0]
         if meal_date == date:
-            meal["meal_type_name"] = MEAL_TYPES.get(meal.get("type"), "Unknown")
+            meal["meal_type_name"] = planning.meal_type_label(meal, names_by_uid)
             filtered.append(meal)
     return filtered
 
@@ -418,9 +423,16 @@ def list_menu_items(menu_uid: str | None = None) -> list[dict]:
     """List saved-menu items; `menu_uid` narrows to one menu.
 
     Items carry uid, menu_uid, recipe_uid, name, day (one-based), order_flag,
-    type_uid, scale and is_ingredient.
+    type_uid, scale and is_ingredient. Only items of a menu that still exists
+    are listed, so a deleted menu leaves no items behind. A `menu_uid` that
+    is not a saved menu returns not_found.
     """
-    items = planning.active(_client().list_menu_items())
+    client = _client()
+    menus = client.list_menus()
+    live_uids = {str(menu.get("uid")) for menu in planning.active(menus)}
+    if menu_uid is not None and str(menu_uid) not in live_uids:
+        return {"error": "not_found", "detail": f"menu '{menu_uid}' not found"}
+    items = planning.items_of_active_menus(client.list_menu_items(), menus)
     if menu_uid is not None:
         items = [i for i in items if str(i.get("menu_uid")) == str(menu_uid)]
     return items
@@ -505,7 +517,8 @@ def add_menu_item(
     Args:
         menu_uid: containing menu (must exist).
         name: item display name.
-        day: one-based day within the menu.
+        day: one-based day within the menu; a day past the menu's length
+            creates nothing.
         recipe_uid: optional recipe to link (text-only when omitted).
         order_flag: display order within the day.
         type_uid: optional meal-type uid.
@@ -514,9 +527,15 @@ def add_menu_item(
     """
     client = _client()
     try:
-        planning.find_by_uid(planning.active(client.list_menus()), menu_uid, "menu")
+        menu = planning.find_by_uid(planning.active(client.list_menus()), menu_uid, "menu")
     except ValueError as exc:
         return {"error": "not_found", "detail": str(exc)}
+    days = menu.get("days")
+    if not isinstance(days, int) or isinstance(days, bool) or days < 1:
+        return {
+            "error": "invalid_menu_item",
+            "detail": f"menu '{menu_uid}' has no usable length (days={days!r})",
+        }
     recipe, error = _recipe_for(client, recipe_uid)
     if error is not None:
         return error
@@ -531,6 +550,7 @@ def add_menu_item(
             type_uid=type_uid,
             scale=scale,
             is_ingredient=is_ingredient,
+            menu_days=days,
         )
     except ValueError as exc:
         return {"error": "invalid_menu_item", "detail": str(exc)}

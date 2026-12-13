@@ -84,6 +84,29 @@ def meal_type_number(meal_type: dict) -> int:
     return original if isinstance(original, int) else 0
 
 
+def meal_type_names(types: list[dict]) -> dict[str, str]:
+    """uid -> name for every meal type the account defines."""
+    return {
+        str(t.get("uid")): str(t.get("name"))
+        for t in types
+        if t.get("uid") and t.get("name")
+    }
+
+
+def meal_type_label(meal: dict, names_by_uid: dict[str, str]) -> str:
+    """The name of a meal entry's meal type.
+
+    The app keys an entry on ``type_uid``. The numeric ``type`` cannot tell
+    custom types apart, because every custom type shares 0 with Breakfast, so
+    the label is the account's own name for the entry's ``type_uid``. The
+    numeric map is used only when ``type_uid`` is empty or unknown.
+    """
+    type_uid = str(meal.get("type_uid") or "")
+    if type_uid and type_uid in names_by_uid:
+        return names_by_uid[type_uid]
+    return MEAL_TYPES.get(meal.get("type"), "Unknown")
+
+
 def meal_type_candidates(types: list[dict]) -> list[dict]:
     """Compact candidate view for an ambiguous meal-type error."""
     return [
@@ -181,11 +204,16 @@ def create_menu_item_record(
     type_uid: str = "",
     scale: str | None = None,
     is_ingredient: bool = False,
+    menu_days: int | None = None,
 ) -> dict:
     if not name.strip():
         raise ValueError("menu item name must not be empty")
     if day < 1:
         raise ValueError("day must be at least 1")
+    if menu_days is not None and day > menu_days:
+        raise ValueError(
+            f"day {day} is past the end of this menu, which has {menu_days} days"
+        )
     return {
         "uid": new_uid(),
         "menu_uid": menu_uid,
@@ -198,6 +226,15 @@ def create_menu_item_record(
         "is_ingredient": is_ingredient,
         "deleted": False,
     }
+
+
+def items_of_active_menus(items: list[dict], menus: list[dict]) -> list[dict]:
+    """Active items whose menu is active too, so a deleted menu leaves no
+    ghost items in a listing."""
+    live = {str(menu.get("uid")) for menu in active(menus)}
+    return [
+        item for item in active(items) if str(item.get("menu_uid")) in live
+    ]
 
 
 def mark_deleted(record: dict) -> dict:
