@@ -127,7 +127,8 @@ $HOME/.local/bin/paprika-mcp --help
 | `list_grocery_items(list_uid, include_checked?)` | List grocery items for a specific list |
 | `list_meal_plans(start_date?, end_date?)` | List meal plan entries, optionally filtered by date |
 | `get_meals_for_date(date)` | Get meal plan entries for a specific date |
-| `add_grocery_item(list_uid, name, ...)` | Add a grocery item to a specific list |
+| `add_grocery_item(list_uid, name, ..., aisle?)` | Add a grocery item to a specific list; `aisle` maps a name onto the account's aisle table |
+| `update_grocery_item(uid, ...)` | Edit one grocery item by uid; unpassed fields stay untouched |
 
 ### Config & Logs
 
@@ -138,7 +139,7 @@ $HOME/.local/bin/paprika-mcp --help
 
 ### Notes
 
-- Mostly read-only; `add_grocery_item` is the only write tool
+- Mostly read-only; `add_grocery_item` and `update_grocery_item` are the write tools
 - The Paprika API is unofficial and undocumented; see [`API_REFERENCE.md`](./API_REFERENCE.md) for details
 - Tokens are cached on disk and refreshed automatically on 401
 

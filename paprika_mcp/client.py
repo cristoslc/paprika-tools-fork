@@ -170,6 +170,23 @@ class PaprikaClient:
         """Return all grocery items across all lists."""
         return self._request("GET", "/v2/sync/groceries/")["result"]
 
+    def list_grocery_aisles(self) -> list:
+        """Return the account's aisle table (uid, name, order_flag)."""
+        return self._request("GET", "/v2/sync/groceryaisles/")["result"]
+
+    def save_grocery_items(self, items: list[dict]) -> dict:
+        """Create, update or soft-delete grocery items (full records).
+
+        Each dict must be a complete record: Paprika replaces the whole entry.
+        Set ``deleted: True`` to remove it from the list.
+        """
+        if not items:
+            return {"result": True}
+        response = self._post_gzip_array("/v2/sync/groceries/", items)
+        if response.get("result") is not True:
+            raise RuntimeError(f"Paprika did not accept the grocery change: {response!r}")
+        return response
+
     def list_meal_plans(self) -> list:
         """Return all meal plan entries."""
         return self._request("GET", "/v2/sync/meals/")["result"]
@@ -274,15 +291,23 @@ class PaprikaClient:
         order_flag: int = 0,
         separate: bool = False,
         recipe_uid: str | None = None,
+        aisle: str | None = None,
+        aisle_uid: str = "",
     ) -> dict:
-        """Create a new grocery item on the specified list."""
+        """Create a new grocery item on the specified list.
+
+        ``aisle`` is the item's aisle name; omitted means no aisle. The caller
+        resolves a known aisle name to the account's own text and uid first
+        (see ``planning.normalize_aisle``), because a live record carries both.
+        """
         item = {
             "uid": str(uuid.uuid4()).upper(),
             "recipe_uid": recipe_uid,
             "name": name,
             "order_flag": order_flag,
             "purchased": purchased,
-            "aisle": "",
+            "aisle": aisle or "",
+            "aisle_uid": aisle_uid,
             "ingredient": ingredient if ingredient is not None else name.lower(),
             "recipe": None,
             "instruction": instruction or "",
@@ -290,9 +315,5 @@ class PaprikaClient:
             "separate": separate,
             "list_uid": list_uid,
         }
-        payload = gzip.compress(json.dumps([item]).encode("utf-8"))
-        return self._request(
-            "POST",
-            "/v2/sync/groceries/",
-            files={"data": ("data", payload)},
-        )
+        return self.save_grocery_items([item])
+

@@ -226,7 +226,7 @@ def get_meals_for_date(date: str) -> list[dict]:
     return filtered
 
 
-# --- meal-plan and saved-menu write helpers ---
+# --- grocery, meal-plan and saved-menu write helpers ---
 # Safety rules for this shared household account: every write targets ONE
 # explicit uid (or creates one record), an ambiguous target returns its
 # candidates instead of a guess, and every successful write returns the
@@ -584,6 +584,7 @@ def add_grocery_item(
     name: str,
     quantity: str | None = None,
     instruction: str | None = None,
+    aisle: str | None = None,
     purchased: bool = False,
     ingredient: str | None = None,
     order_flag: int = 0,
@@ -593,8 +594,19 @@ def add_grocery_item(
     """Add a grocery item to a specific list.
 
     Requires list_uid. If ingredient is not provided, it defaults to name.lower().
+    `aisle` is the item's aisle name on that list; omitted (or empty) means no
+    aisle. A name that matches one of the account's aisles (see the aisle text
+    on existing items) is stored the household's own way, with that aisle's
+    uid, so the list groups it there; any other text is stored as given.
     """
-    return _client().create_grocery_item(
+    client = _client()
+    aisle_text = (aisle or "").strip()
+    aisle_uid = ""
+    if aisle_text:
+        aisle_text, aisle_uid = planning.normalize_aisle(
+            client.list_grocery_aisles(), aisle_text
+        )
+    return client.create_grocery_item(
         list_uid=list_uid,
         name=name,
         quantity=quantity,
@@ -604,7 +616,85 @@ def add_grocery_item(
         order_flag=order_flag,
         separate=separate,
         recipe_uid=recipe_uid,
+        aisle=aisle_text,
+        aisle_uid=aisle_uid,
     )
+
+
+@mcp.tool()
+def update_grocery_item(
+    uid: str,
+    name: str | None = None,
+    quantity: str | None = None,
+    instruction: str | None = None,
+    aisle: str | None = None,
+    purchased: bool | None = None,
+    ingredient: str | None = None,
+    order_flag: int | None = None,
+    separate: bool | None = None,
+) -> dict:
+    """Edit ONE grocery item by uid and return the changed item.
+
+    Only the fields you pass change; every other field stays exactly as it is,
+    including the item's list, its recipe link, its ingredient text and whether
+    it is already checked off. An empty string clears a text field (``quantity=""``
+    clears the quantity), and ``purchased=False`` or ``separate=False`` sets that
+    field to false rather than leaving it alone.
+
+    Args:
+        uid: the item's uid from list_grocery_items.
+        name: new item name.
+        quantity: new quantity text.
+        instruction: new instruction text (the note under the item).
+        aisle: new aisle name; "" removes the aisle. A name that matches one of
+            the account's aisles is stored with that aisle's uid.
+        purchased: true to check the item off, false to uncheck it.
+        ingredient: new ingredient text (the pantry-matching key).
+        order_flag: new display order within the list.
+        separate: whether the item is its own line rather than part of a group.
+
+    An unknown uid, or an item that has been deleted, returns not_found and
+    changes nothing. There is no bulk update, no update by name, and no delete:
+    ask for the uid from list_grocery_items first.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(
+            planning.active(client.list_grocery_items()), uid, "grocery item"
+        )
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    changes = {
+        "name": name,
+        "quantity": quantity,
+        "instruction": instruction,
+        "purchased": purchased,
+        "ingredient": ingredient,
+        "order_flag": order_flag,
+        "separate": separate,
+    }
+    if aisle is None and all(value is None for value in changes.values()):
+        return {
+            "error": "no_changes",
+            "detail": "update_grocery_item needs at least one field to change",
+        }
+    aisle_text: str | None = None
+    aisle_uid = ""
+    if aisle is not None:
+        aisle_text = aisle.strip()
+        if aisle_text:
+            aisle_text, aisle_uid = planning.normalize_aisle(
+                client.list_grocery_aisles(), aisle_text
+            )
+    try:
+        record = planning.update_grocery_record(
+            existing, aisle=aisle_text, aisle_uid=aisle_uid, **changes
+        )
+    except ValueError as exc:
+        return {"error": "invalid_grocery_item", "detail": str(exc)}
+    client.save_grocery_items([record])
+    return {"result": True, "grocery_item": record}
+
 
 
 def main() -> None:

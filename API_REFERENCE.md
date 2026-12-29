@@ -35,10 +35,14 @@ to the underlying API. Meal-plan writes are intentionally not exposed.
 - `get_meals_for_date(date)` - Return meal plan entries for a specific `YYYY-MM-DD` date with `meal_type_name` added.
 
 **Writes (limited):**
-- `add_grocery_item(list_uid, name, quantity?, instruction?, purchased?, ingredient?, order_flag?, separate?, recipe_uid?)`
+- `add_grocery_item(list_uid, name, quantity?, instruction?, purchased?, ingredient?, order_flag?, separate?, recipe_uid?, aisle?)`
   - `list_uid` is required.
   - `ingredient` defaults to `name.lower()` when omitted.
-  - `aisle` is always sent as an empty string to allow Paprika auto-assignment.
+  - Omit `aisle` to send an empty string and let Paprika auto-assign; pass a name to set the account's matching aisle text and uid.
+- `update_grocery_item(uid, ...)`
+  - Edits one grocery item by explicit uid and returns the changed object.
+  - A field left as None stays untouched; `""` clears a text field; `False` is a value for `purchased` and `separate`.
+  - Unknown or soft-deleted uids return `not_found`; an empty edit returns `no_changes`.
 
 **Core read tools:**
 - `get_sync_status`, `list_recipes`, `get_recipe`, `list_categories`, `list_grocery_lists`, `list_grocery_items`, `list_meal_plans`
@@ -153,7 +157,8 @@ Authorization: Bearer <token>
 
 **Tooling Note:**
 - The MCP tool `list_grocery_items` requires `list_uid` and filters by list; set `include_checked=true` to include purchased items.
-- The MCP tool `add_grocery_item` requires `list_uid`; when `ingredient` is omitted it defaults to `name.lower()` and `aisle` is left empty for auto-assignment.
+- The MCP tool `add_grocery_item` requires `list_uid`; when `ingredient` is omitted it defaults to `name.lower()`, and an omitted `aisle` is left empty for auto-assignment.
+- The MCP tool `update_grocery_item` requires the item `uid` and writes one record; it never bulk-edits.
 
 #### Create/Update Grocery Items
 **Request:**
@@ -197,7 +202,7 @@ data: <gzip-compressed JSON array>
 2. Send as multipart/form-data with field name `data`
 3. Client must generate UUID for new items
 4. Must specify `list_uid` to target correct list
-5. Leave `aisle` empty - Paprika auto-assigns
+5. Omit `aisle` to let Paprika auto-assign, or pass a name and the server resolves the account's matching (text, uid) pair
 
 #### Delete Grocery Items
 **Request:**

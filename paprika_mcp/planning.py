@@ -1,11 +1,11 @@
-"""Pure helpers for meal-plan and saved-menu writes.
+"""Pure helpers for meal-plan, saved-menu and grocery-item writes.
 
 Paprika's sync API has no per-uid write endpoint for these resources. A
 create or update is a gzip-compressed JSON array POSTed to the collection
-(``/v2/sync/meals/``, ``/v2/sync/menus/``, ``/v2/sync/menuitems/``), and a
-delete is the same full record with ``deleted: true``. The API replaces the
-whole record, so an update must start from the current record and preserve
-fields the caller did not change.
+(``/v2/sync/meals/``, ``/v2/sync/menus/``, ``/v2/sync/menuitems/``,
+``/v2/sync/groceries/``), and a delete is the same full record with
+``deleted: true``. The API replaces the whole record, so an update must start
+from the current record and preserve fields the caller did not change.
 
 This module holds the record-shaping logic with no I/O, so it is testable
 with synthetic fixtures. The server layer does the lookups and the POSTs.
@@ -255,3 +255,74 @@ def duplicate_named(
         if str(record.get("name", "")).strip().casefold() == wanted
         and str(record.get("uid")) != str(exclude_uid)
     ]
+
+
+def normalize_aisle(aisles: list[dict], text: str) -> tuple[str, str]:
+    """Return the (aisle text, aisle uid) pair to store for a caller's name.
+
+    A grocery record carries the aisle twice: ``aisle`` is the text the list
+    shows, and ``aisle_uid`` references a row of the account's own aisle table
+    (``/v2/sync/groceryaisles/``, records of uid/name/order_flag). Measured on
+    the household account 2026-12-14: of 128 items, 81 had an aisle, and every
+    one of those 81 carried an ``aisle_uid`` that exists in that table with the
+    text equal to the row's name; the other 47 were empty in both fields. So a
+    name that matches a table row is stored the account's own way (canonical
+    text plus that row's uid), and any other text is stored as given with an
+    empty uid — a shape the API accepts and returns unchanged.
+    """
+    wanted = str(text).strip()
+    if not wanted:
+        return "", ""
+    for aisle in active(aisles):
+        if str(aisle.get("name", "")).strip().casefold() == wanted.casefold():
+            return str(aisle.get("name") or wanted), str(aisle.get("uid") or "")
+    return wanted, ""
+
+
+def update_grocery_record(
+    existing: dict,
+    *,
+    name: str | None = None,
+    quantity: str | None = None,
+    instruction: str | None = None,
+    aisle: str | None = None,
+    aisle_uid: str = "",
+    purchased: bool | None = None,
+    ingredient: str | None = None,
+    order_flag: int | None = None,
+    separate: bool | None = None,
+) -> dict:
+    """Return the full replacement grocery record with only the requested changes.
+
+    ``existing`` is the live record, so every key it carries survives — the
+    live shape has thirteen (aisle, aisle_uid, ingredient, instruction,
+    list_uid, name, order_flag, purchased, quantity, recipe, recipe_uid,
+    separate, uid), and rebuilding the record from constants instead would
+    erase the ones a create never sends (``aisle_uid``, ``recipe``).
+
+    A field left as None is untouched. An empty string clears a text field,
+    and False is a value for ``purchased`` and ``separate``, not an absence.
+    The ``deleted`` key is neither added nor removed: this is an edit, not a
+    delete.
+    """
+    if name is not None and not name.strip():
+        raise ValueError("grocery item name must not be empty")
+    record = dict(existing)
+    if name is not None:
+        record["name"] = name.strip()
+    if quantity is not None:
+        record["quantity"] = quantity
+    if instruction is not None:
+        record["instruction"] = instruction
+    if aisle is not None:
+        record["aisle"] = aisle
+        record["aisle_uid"] = aisle_uid
+    if purchased is not None:
+        record["purchased"] = purchased
+    if ingredient is not None:
+        record["ingredient"] = ingredient
+    if order_flag is not None:
+        record["order_flag"] = order_flag
+    if separate is not None:
+        record["separate"] = separate
+    return record
