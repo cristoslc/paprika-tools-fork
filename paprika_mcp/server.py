@@ -155,7 +155,7 @@ def list_grocery_items(list_uid: str, include_checked: bool = False) -> list[dic
         list_uid: Grocery list UID to filter items.
         include_checked: Include checked/purchased items when true.
     """
-    items = _client().list_grocery_items()
+    items = planning.active(_client().list_grocery_items())
     items = [item for item in items if item.get("list_uid") == list_uid]
     if not include_checked:
         items = [item for item in items if not item.get("purchased")]
@@ -654,8 +654,9 @@ def update_grocery_item(
         separate: whether the item is its own line rather than part of a group.
 
     An unknown uid, or an item that has been deleted, returns not_found and
-    changes nothing. There is no bulk update, no update by name, and no delete:
-    ask for the uid from list_grocery_items first.
+    changes nothing. There is no bulk update and no update by name: ask for the
+    uid from list_grocery_items first. To remove an item from the list, use
+    delete_grocery_item(uid).
     """
     client = _client()
     try:
@@ -692,6 +693,31 @@ def update_grocery_item(
         )
     except ValueError as exc:
         return {"error": "invalid_grocery_item", "detail": str(exc)}
+    client.save_grocery_items([record])
+    return {"result": True, "grocery_item": record}
+
+
+@mcp.tool()
+def delete_grocery_item(uid: str) -> dict:
+    """Delete ONE grocery item by uid (soft delete) and return it.
+
+    Paprika has no true DELETE endpoint for grocery items: the item's full
+    record is re-POSTed with ``deleted: true``, which removes it from the list
+    and from sync reads. This is not checking the item off (that is
+    ``update_grocery_item(uid, purchased=True)``, which keeps it on the list).
+
+    The recipe itself is never touched. There is no bulk or by-filter delete;
+    ask for the uid from list_grocery_items first. An unknown uid, or an item
+    that was already deleted, returns not_found and writes nothing.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(
+            planning.active(client.list_grocery_items()), uid, "grocery item"
+        )
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    record = planning.mark_deleted(existing)
     client.save_grocery_items([record])
     return {"result": True, "grocery_item": record}
 

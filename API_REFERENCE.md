@@ -12,7 +12,7 @@ For high-level implementation patterns and sync logic, refer to `./CLAUDE.md`.
 - **V1 Authentication Required**: V2 can trigger "Unrecognized client" errors
 - **HTTP Basic Auth + Form Data**: Unique authentication pattern
 - **Gzip Response Handling**: Some responses compressed, some not
-- **No True Deletion**: Only soft delete via `purchased=True` (groceries) or `in_trash=True` (recipes)
+- **No True Deletion**: Groceries are soft-deleted by re-POSTing the record with `deleted: true`; recipes use `in_trash: true`
 - **Client UUID Generation**: Must generate UUID4 (uppercase) for new items
 - **Two-Step Recipe Fetch**: List endpoint returns only `{uid, hash}` pairs; must fetch each recipe individually
 - **Hash-Based Change Detection**: Compare recipe hashes to detect changes without downloading full data
@@ -43,6 +43,9 @@ to the underlying API. Meal-plan writes are intentionally not exposed.
   - Edits one grocery item by explicit uid and returns the changed object.
   - A field left as None stays untouched; `""` clears a text field; `False` is a value for `purchased` and `separate`.
   - Unknown or soft-deleted uids return `not_found`; an empty edit returns `no_changes`.
+- `delete_grocery_item(uid)`
+  - Soft-deletes one grocery item by re-POSTing its full record with `deleted: true`.
+  - Unknown or already-deleted uids return `not_found`; there is no bulk delete.
 
 **Core read tools:**
 - `get_sync_status`, `list_recipes`, `get_recipe`, `list_categories`, `list_grocery_lists`, `list_grocery_items`, `list_meal_plans`
@@ -159,6 +162,7 @@ Authorization: Bearer <token>
 - The MCP tool `list_grocery_items` requires `list_uid` and filters by list; set `include_checked=true` to include purchased items.
 - The MCP tool `add_grocery_item` requires `list_uid`; when `ingredient` is omitted it defaults to `name.lower()`, and an omitted `aisle` is left empty for auto-assignment.
 - The MCP tool `update_grocery_item` requires the item `uid` and writes one record; it never bulk-edits.
+- The MCP tool `delete_grocery_item` requires the item `uid` and soft-deletes one record; it is not the same as `purchased=True`, which only checks the item off.
 
 #### Create/Update Grocery Items
 **Request:**
@@ -216,7 +220,7 @@ Authorization: Bearer <token>
 404 Not Found
 ```
 
-**Note:** True deletion NOT supported. Use soft delete by setting `purchased: true`.
+**Note:** True deletion is NOT supported. Re-POST the full record with `deleted: true` to soft-delete it; `purchased: true` only checks the item off. The MCP tool `delete_grocery_item(uid)` does this.
 
 ---
 
@@ -1182,7 +1186,7 @@ No `PUT /frames/{frameId}/meals/sittings/{sittingId}` calls were captured in `ou
 1. **Gzip Compression**: Responses MAY be gzip compressed (check for `\x1f\x8b` magic bytes)
 2. **All-or-Nothing**: GET endpoints return ALL items from ALL lists/categories
 3. **Client-Generated IDs**: Must generate UUID4 (uppercase) for new items
-4. **Soft Delete Only**: True deletion not supported — use `purchased: true` for groceries, `in_trash: true` for recipes
+4. **Soft Delete Only**: True deletion is not supported. Re-POST the grocery record with `deleted: true`, or set `in_trash: true` for recipes.
 5. **Rate Limits**: Unknown - recommend 60+ second intervals
 6. **Multiple Lists**: Must filter items by `list_uid` client-side
 7. **Unofficial API**: May break with app updates, no official documentation
