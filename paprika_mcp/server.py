@@ -163,6 +163,17 @@ def list_grocery_items(list_uid: str, include_checked: bool = False) -> list[dic
 
 
 @mcp.tool()
+def list_grocery_aisles() -> list[dict]:
+    """List the account's grocery aisle table (uid, name, order_flag).
+
+    Soft-deleted aisles are excluded. Use an aisle's `name` with
+    add_grocery_item or update_grocery_item (`aisle`); a name that matches one
+    of these rows is stored on the item with that row's text and uid.
+    """
+    return planning.active(_client().list_grocery_aisles())
+
+
+@mcp.tool()
 def list_pantry_items(include_out_of_stock: bool = False) -> list[dict]:
     """List the household's pantry inventory: what is already at home.
 
@@ -616,8 +627,8 @@ def add_grocery_item(
 
     Requires list_uid. If ingredient is not provided, it defaults to name.lower().
     `aisle` is the item's aisle name on that list; omitted (or empty) means no
-    aisle. A name that matches one of the account's aisles (see the aisle text
-    on existing items) is stored the household's own way, with that aisle's
+    aisle. A name that matches one of the account's aisles (see
+    list_grocery_aisles) is stored the household's own way, with that aisle's
     uid, so the list groups it there; any other text is stored as given.
     """
     client = _client()
@@ -668,7 +679,8 @@ def update_grocery_item(
         quantity: new quantity text.
         instruction: new instruction text (the note under the item).
         aisle: new aisle name; "" removes the aisle. A name that matches one of
-            the account's aisles is stored with that aisle's uid.
+            the account's aisles (see list_grocery_aisles) is stored with that
+            aisle's uid.
         purchased: true to check the item off, false to uncheck it.
         ingredient: new ingredient text (the pantry-matching key).
         order_flag: new display order within the list.
@@ -742,6 +754,270 @@ def delete_grocery_item(uid: str) -> dict:
     client.save_grocery_items([record])
     return {"result": True, "grocery_item": record}
 
+
+# --- grocery list and aisle writes ---
+
+@mcp.tool()
+def create_grocery_list(
+    name: str,
+    order_flag: int | None = None,
+    is_default: bool = False,
+    reminders_list: str | None = None,
+) -> dict:
+    """Create ONE grocery list and return it.
+
+    A name that already exists (case-insensitive) creates nothing and returns
+    the existing candidates. Creating a second default list is refused while
+    another active list is already default: the API's default-list invariant
+    is unverified, so the tool refuses rather than guess. `order_flag` omitted
+    appends after the highest active list; `reminders_list` omitted uses the
+    list name.
+    """
+    client = _client()
+    lists = client.list_grocery_lists()
+    if is_default:
+        defaults = [
+            record for record in planning.active(lists) if record.get("is_default")
+        ]
+        if defaults:
+            return {
+                "error": "default_list_exists",
+                "detail": (
+                    "another active grocery list is already the default; "
+                    "update that list's is_default first"
+                ),
+                "candidates": defaults,
+            }
+    duplicates = planning.duplicate_named(lists, name)
+    if duplicates:
+        return {
+            "error": "duplicate_grocery_list_name",
+            "name": name,
+            "candidates": duplicates,
+        }
+    try:
+        record = planning.create_grocery_list_record(
+            name=name,
+            order_flag=(
+                planning.next_order_flag(lists) if order_flag is None else order_flag
+            ),
+            is_default=is_default,
+            reminders_list=name.strip() if reminders_list is None else reminders_list,
+        )
+    except ValueError as exc:
+        return {"error": "invalid_grocery_list", "detail": str(exc)}
+    client.save_grocery_lists([record])
+    return {"result": True, "grocery_list": record}
+
+
+@mcp.tool()
+def update_grocery_list(
+    uid: str,
+    name: str | None = None,
+    order_flag: int | None = None,
+    is_default: bool | None = None,
+    reminders_list: str | None = None,
+) -> dict:
+    """Edit ONE grocery list by uid and return the changed list.
+
+    Only the supplied fields change; every other field stays as it is. A new
+    name that already belongs to another active list returns candidates and
+    changes nothing. `is_default` is allowed to change here without touching
+    another list, because the API's default-list invariant is unverified and
+    this is the recovery path before deleting a default list.
+
+    Args:
+        uid: the list uid from list_grocery_lists.
+        name: new list name (must not be empty).
+        order_flag: new display order.
+        is_default: true to mark this list default, false to clear the flag.
+        reminders_list: new associated iOS Reminders list name.
+    """
+    client = _client()
+    lists = client.list_grocery_lists()
+    try:
+        existing = planning.find_by_uid(planning.active(lists), uid, "grocery list")
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    if (
+        name is None
+        and order_flag is None
+        and is_default is None
+        and reminders_list is None
+    ):
+        return {
+            "error": "no_changes",
+            "detail": "update_grocery_list needs at least one field to change",
+        }
+    fields: dict = {}
+    if name is not None:
+        if not name.strip():
+            return {
+                "error": "invalid_grocery_list",
+                "detail": "grocery list name must not be empty",
+            }
+        duplicates = planning.duplicate_named(lists, name, exclude_uid=uid)
+        if duplicates:
+            return {
+                "error": "duplicate_grocery_list_name",
+                "name": name,
+                "candidates": duplicates,
+            }
+        fields["name"] = name.strip()
+    if order_flag is not None:
+        fields["order_flag"] = order_flag
+    if is_default is not None:
+        fields["is_default"] = is_default
+    if reminders_list is not None:
+        fields["reminders_list"] = reminders_list
+    record = planning.update_record(existing, **fields)
+    client.save_grocery_lists([record])
+    return {"result": True, "grocery_list": record}
+
+
+@mcp.tool()
+def delete_grocery_list(uid: str) -> dict:
+    """Delete ONE grocery list by uid (soft delete) and return it.
+
+    Refuses to delete the current default list when no other active list is
+    default: set another list's is_default first with update_grocery_list,
+    then delete this one. Deleting a non-default list, or a default list that
+    has another active default, is allowed. An unknown uid, or a list that was
+    already deleted, returns not_found and writes nothing.
+
+    The list's items are not deleted or moved by this call: every item keeps
+    its list_uid text until edited with update_grocery_item. There is no bulk
+    delete.
+    """
+    client = _client()
+    lists = client.list_grocery_lists()
+    try:
+        existing = planning.find_by_uid(planning.active(lists), uid, "grocery list")
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    if existing.get("is_default"):
+        other_defaults = [
+            record
+            for record in planning.active(lists)
+            if str(record.get("uid")) != str(uid) and record.get("is_default")
+        ]
+        if not other_defaults:
+            return {
+                "error": "cannot_delete_default_list",
+                "detail": (
+                    f"grocery list '{uid}' is the default list and no other "
+                    "active list is default; set another list's is_default "
+                    "first with update_grocery_list"
+                ),
+                "grocery_list_uid": str(uid),
+            }
+    record = planning.mark_deleted(existing)
+    client.save_grocery_lists([record])
+    return {"result": True, "grocery_list": record}
+
+
+@mcp.tool()
+def create_grocery_aisle(name: str, order_flag: int | None = None) -> dict:
+    """Create ONE grocery aisle and return it.
+
+    A name that already exists (case-insensitive) creates nothing and returns
+    the existing candidates. `order_flag` omitted appends after the highest
+    active aisle.
+    """
+    client = _client()
+    aisles = client.list_grocery_aisles()
+    duplicates = planning.duplicate_named(aisles, name)
+    if duplicates:
+        return {
+            "error": "duplicate_grocery_aisle_name",
+            "name": name,
+            "candidates": duplicates,
+        }
+    try:
+        record = planning.create_grocery_aisle_record(
+            name=name,
+            order_flag=(
+                planning.next_order_flag(aisles) if order_flag is None else order_flag
+            ),
+        )
+    except ValueError as exc:
+        return {"error": "invalid_grocery_aisle", "detail": str(exc)}
+    client.save_grocery_aisles([record])
+    return {"result": True, "grocery_aisle": record}
+
+
+@mcp.tool()
+def update_grocery_aisle(
+    uid: str,
+    name: str | None = None,
+    order_flag: int | None = None,
+) -> dict:
+    """Edit ONE grocery aisle by uid and return the changed aisle.
+
+    Only the supplied fields change; every other field stays as it is. A new
+    name that already belongs to another active aisle returns candidates and
+    changes nothing. Renaming or editing an aisle does not rewrite grocery
+    items that reference it: they keep their own aisle text and aisle_uid
+    until edited with update_grocery_item.
+
+    Args:
+        uid: the aisle uid from list_grocery_aisles.
+        name: new aisle name (must not be empty).
+        order_flag: new display order.
+    """
+    client = _client()
+    aisles = client.list_grocery_aisles()
+    try:
+        existing = planning.find_by_uid(planning.active(aisles), uid, "grocery aisle")
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    if name is None and order_flag is None:
+        return {
+            "error": "no_changes",
+            "detail": "update_grocery_aisle needs at least one field to change",
+        }
+    fields: dict = {}
+    if name is not None:
+        if not name.strip():
+            return {
+                "error": "invalid_grocery_aisle",
+                "detail": "grocery aisle name must not be empty",
+            }
+        duplicates = planning.duplicate_named(aisles, name, exclude_uid=uid)
+        if duplicates:
+            return {
+                "error": "duplicate_grocery_aisle_name",
+                "name": name,
+                "candidates": duplicates,
+            }
+        fields["name"] = name.strip()
+    if order_flag is not None:
+        fields["order_flag"] = order_flag
+    record = planning.update_record(existing, **fields)
+    client.save_grocery_aisles([record])
+    return {"result": True, "grocery_aisle": record}
+
+
+@mcp.tool()
+def delete_grocery_aisle(uid: str) -> dict:
+    """Delete ONE grocery aisle by uid (soft delete) and return it.
+
+    Deleting an aisle does not rewrite grocery items that reference it: items
+    keep their aisle and aisle_uid text until edited with update_grocery_item
+    (pass a new aisle or "" to change them). This call does not touch any
+    grocery item. An unknown uid, or an aisle that was already deleted,
+    returns not_found and writes nothing. There is no bulk delete.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(
+            planning.active(client.list_grocery_aisles()), uid, "grocery aisle"
+        )
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    record = planning.mark_deleted(existing)
+    client.save_grocery_aisles([record])
+    return {"result": True, "grocery_aisle": record}
 
 
 def main() -> None:

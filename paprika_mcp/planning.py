@@ -257,6 +257,48 @@ def update_record(existing: dict, **fields) -> dict:
     return record
 
 
+def next_order_flag(records: list[dict]) -> int:
+    """The next display order after the highest active record (0 when none)."""
+    flags = [
+        record.get("order_flag")
+        for record in active(records)
+        if isinstance(record.get("order_flag"), int)
+        and not isinstance(record.get("order_flag"), bool)
+    ]
+    return max(flags, default=-1) + 1
+
+
+def create_grocery_list_record(
+    *,
+    name: str,
+    order_flag: int = 0,
+    is_default: bool = False,
+    reminders_list: str = "",
+) -> dict:
+    """Build a new grocery-list record (uid, name, order_flag, is_default,
+    reminders_list)."""
+    if not name.strip():
+        raise ValueError("grocery list name must not be empty")
+    return {
+        "uid": new_uid(),
+        "name": name.strip(),
+        "order_flag": order_flag,
+        "is_default": is_default,
+        "reminders_list": reminders_list,
+    }
+
+
+def create_grocery_aisle_record(*, name: str, order_flag: int = 0) -> dict:
+    """Build a new grocery-aisle record (uid, name, order_flag)."""
+    if not name.strip():
+        raise ValueError("grocery aisle name must not be empty")
+    return {
+        "uid": new_uid(),
+        "name": name.strip(),
+        "order_flag": order_flag,
+    }
+
+
 def duplicate_named(
     records: list[dict], name: str, *, exclude_uid: str | None = None
 ) -> list[dict]:
