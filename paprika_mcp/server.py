@@ -524,6 +524,75 @@ def rename_menu(uid: str, name: str) -> dict:
 
 
 @mcp.tool()
+def update_menu(
+    uid: str,
+    days: int | None = None,
+    notes: str | None = None,
+    order_flag: int | None = None,
+) -> dict:
+    """Edit ONE saved menu's days, notes or order_flag by uid; return it.
+
+    Only the supplied fields change; the menu's uid, name and every other
+    live key survive. Renaming is rename_menu's job. `days` cannot shrink
+    below the highest day of an active item in this menu: the call returns
+    invalid_menu with the blocking day (and `blocking_day`) and writes
+    nothing, so move or remove that item first. Soft-deleted items do not
+    block shortening. An unknown uid returns not_found and writes nothing;
+    naming no field returns no_changes.
+
+    Args:
+        uid: the menu uid from list_menus.
+        days: new menu length (whole number of days, at least 1).
+        notes: new notes text; "" clears it.
+        order_flag: new display order.
+    """
+    client = _client()
+    menus = client.list_menus()
+    try:
+        existing = planning.find_by_uid(planning.active(menus), uid, "menu")
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    if days is None and notes is None and order_flag is None:
+        return {
+            "error": "no_changes",
+            "detail": "update_menu needs at least one field to change",
+        }
+    highest_item_day: int | None = None
+    if days is not None:
+        if isinstance(days, bool) or not isinstance(days, int):
+            return {
+                "error": "invalid_menu",
+                "detail": "days must be a whole number",
+            }
+        if days < 1:
+            return {"error": "invalid_menu", "detail": "days must be at least 1"}
+        highest_item_day = planning.highest_menu_item_day(
+            client.list_menu_items(), str(uid)
+        )
+        if days < highest_item_day:
+            return {
+                "error": "invalid_menu",
+                "detail": (
+                    f"menu '{uid}' has an active item on day {highest_item_day}; "
+                    f"days cannot be less than {highest_item_day}"
+                ),
+                "blocking_day": highest_item_day,
+            }
+    try:
+        record = planning.update_menu_record(
+            existing,
+            days=days,
+            notes=notes,
+            order_flag=order_flag,
+            highest_item_day=highest_item_day,
+        )
+    except ValueError as exc:
+        return {"error": "invalid_menu", "detail": str(exc)}
+    client.save_menus([record])
+    return {"result": True, "menu": record}
+
+
+@mcp.tool()
 def delete_menu(uid: str) -> dict:
     """Delete ONE saved menu by uid (soft delete) and return it.
 
@@ -595,6 +664,152 @@ def add_menu_item(
         return {"error": "invalid_menu_item", "detail": str(exc)}
     client.save_menu_items([item])
     return {"result": True, "menu_item": item}
+
+
+@mcp.tool()
+def update_menu_item(
+    uid: str,
+    name: str | None = None,
+    day: int | None = None,
+    order_flag: int | None = None,
+    recipe_uid: str | None = None,
+    clear_recipe: bool = False,
+    type_uid: str | None = None,
+    scale: str | None = None,
+    is_ingredient: bool | None = None,
+    menu_uid: str | None = None,
+) -> dict:
+    """Edit ONE saved-menu item by uid and return the changed item.
+
+    Only the supplied fields change; every other key of the live item survives
+    (uid, menu_uid, recipe_uid, name, day, order_flag, type_uid, scale,
+    is_ingredient and any unknown live key). A changed `day` must fit the
+    menu's length. Passing `menu_uid` moves the item to that active menu;
+    the final day (the supplied `day`, or the item's current day) must fit the
+    target menu's days, or the call returns invalid_menu_item naming the day
+    and the target length and writes nothing. An unknown item uid, or an
+    unknown/deleted target menu, returns not_found and writes nothing.
+
+    `recipe_uid` links an active recipe (the record's recipe_uid becomes the
+    recipe's uid; the recipe itself is never modified), `clear_recipe=True`
+    nulls the link and takes precedence over recipe_uid, an unknown recipe
+    returns recipe_lookup_failed and a trashed one recipe_not_found, both
+    writing nothing. `type_uid` sets the meal-type reference; `scale=""`
+    clears the scale to null; `is_ingredient` must be true or false. Naming no
+    field returns no_changes. There is no bulk update and no update by name.
+
+    Args:
+        uid: the menu item uid from list_menu_items.
+        name: new item display name (must not be empty).
+        day: new one-based day within the item's (or target) menu.
+        order_flag: new display order within the day.
+        recipe_uid: link an active recipe by uid.
+        clear_recipe: true to remove the recipe link (null).
+        type_uid: new meal-type uid; "" clears it.
+        scale: new serving scale; "" clears it.
+        is_ingredient: whether the entry is an ingredient (true or false).
+        menu_uid: move the item to another active saved menu.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(
+            planning.active(client.list_menu_items()), uid, "menu item"
+        )
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    recipe_text = str(recipe_uid or "").strip()
+    has_recipe_change = clear_recipe or bool(recipe_text)
+    if (
+        name is None
+        and day is None
+        and order_flag is None
+        and not has_recipe_change
+        and type_uid is None
+        and scale is None
+        and is_ingredient is None
+        and menu_uid is None
+    ):
+        return {
+            "error": "no_changes",
+            "detail": "update_menu_item needs at least one field to change",
+        }
+    menus = client.list_menus()
+    target_menu_uid: str | None = None
+    menu_days: int | None = None
+    if menu_uid is not None or day is not None:
+        lookup_uid = str(menu_uid) if menu_uid is not None else str(existing.get("menu_uid"))
+        try:
+            menu = planning.find_by_uid(planning.active(menus), lookup_uid, "menu")
+        except ValueError as exc:
+            return {"error": "not_found", "detail": str(exc)}
+        menu_days_value = menu.get("days")
+        if (
+            isinstance(menu_days_value, bool)
+            or not isinstance(menu_days_value, int)
+            or menu_days_value < 1
+        ):
+            return {
+                "error": "invalid_menu_item",
+                "detail": (
+                    f"menu '{lookup_uid}' has no usable length "
+                    f"(days={menu_days_value!r})"
+                ),
+            }
+        if day is not None:
+            if isinstance(day, bool) or not isinstance(day, int) or day < 1:
+                return {
+                    "error": "invalid_menu_item",
+                    "detail": "day must be a whole number of at least 1",
+                }
+        effective_day = day if day is not None else existing.get("day")
+        if (
+            isinstance(effective_day, bool)
+            or not isinstance(effective_day, int)
+            or effective_day < 1
+        ):
+            return {
+                "error": "invalid_menu_item",
+                "detail": (
+                    f"item day {effective_day!r} is not a valid day in the "
+                    "target menu"
+                ),
+            }
+        if effective_day > menu_days_value:
+            return {
+                "error": "invalid_menu_item",
+                "detail": (
+                    f"day {effective_day} is past the end of this menu, "
+                    f"which has {menu_days_value} days"
+                ),
+            }
+        menu_days = menu_days_value
+        if menu_uid is not None:
+            target_menu_uid = str(menu.get("uid"))
+    new_recipe_uid: object = planning.UNSET
+    if clear_recipe:
+        new_recipe_uid = None
+    elif recipe_text:
+        recipe, error = _recipe_for(client, recipe_text)
+        if error is not None:
+            return error
+        new_recipe_uid = str(recipe.get("uid"))
+    try:
+        record = planning.update_menu_item_record(
+            existing,
+            name=name,
+            day=day,
+            order_flag=order_flag,
+            recipe_uid=new_recipe_uid,
+            type_uid=type_uid,
+            scale=scale,
+            is_ingredient=is_ingredient,
+            menu_uid=target_menu_uid,
+            menu_days=menu_days,
+        )
+    except ValueError as exc:
+        return {"error": "invalid_menu_item", "detail": str(exc)}
+    client.save_menu_items([record])
+    return {"result": True, "menu_item": record}
 
 
 @mcp.tool()

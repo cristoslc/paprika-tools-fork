@@ -254,6 +254,59 @@ def rename_menu_record(existing: dict, name: str) -> dict:
     return record
 
 
+def highest_menu_item_day(items: list[dict], menu_uid: str) -> int:
+    """The highest active item day in one menu (0 when the menu has no items).
+
+    Soft-deleted items and items of other menus are ignored, and non-integer
+    day values are not counted: only a real active item can block shortening
+    the menu.
+    """
+    days = [
+        item.get("day")
+        for item in active(items)
+        if str(item.get("menu_uid")) == str(menu_uid)
+        and isinstance(item.get("day"), int)
+        and not isinstance(item.get("day"), bool)
+    ]
+    return max(days, default=0)
+
+
+def update_menu_record(
+    existing: dict,
+    *,
+    days: int | None = None,
+    notes: str | None = None,
+    order_flag: int | None = None,
+    highest_item_day: int | None = None,
+) -> dict:
+    """Return a full replacement menu record with only the requested changes.
+
+    ``days`` may not shrink below an active item's day: a menu shorter than
+    one of its items would orphan that item on a day the menu no longer has.
+    The error names the blocking day so the caller can move or remove the item
+    first. The live record's other keys (uid, name, deleted, ...) survive.
+    """
+    fields: dict = {}
+    if days is not None:
+        if isinstance(days, bool) or not isinstance(days, int):
+            raise ValueError("days must be a whole number")
+        if days < 1:
+            raise ValueError("days must be at least 1")
+        if highest_item_day is not None and days < highest_item_day:
+            raise ValueError(
+                f"menu has an active item on day {highest_item_day}; "
+                f"days cannot be less than {highest_item_day}"
+            )
+        fields["days"] = days
+    if notes is not None:
+        fields["notes"] = notes
+    if order_flag is not None:
+        if isinstance(order_flag, bool) or not isinstance(order_flag, int):
+            raise ValueError("order_flag must be a whole number")
+        fields["order_flag"] = order_flag
+    return update_record(existing, **fields)
+
+
 def create_menu_item_record(
     *,
     menu_uid: str,
@@ -286,6 +339,78 @@ def create_menu_item_record(
         "is_ingredient": is_ingredient,
         "deleted": False,
     }
+
+
+def update_menu_item_record(
+    existing: dict,
+    *,
+    name: str | None = None,
+    day: int | None = None,
+    order_flag: int | None = None,
+    recipe_uid: object = UNSET,
+    type_uid: str | None = None,
+    scale: str | None = None,
+    is_ingredient: bool | None = None,
+    menu_uid: str | None = None,
+    menu_days: int | None = None,
+) -> dict:
+    """Return a full replacement menu-item record with only the requested changes.
+
+    Every key of the live record survives except the named fields. ``day`` and
+    a move to ``menu_uid`` are checked against ``menu_days`` (the target menu's
+    length) when given; moving without a new day still has to fit the target.
+    ``scale=""`` clears the scale to null. The ``deleted`` key is neither added
+    nor removed: this is an edit, not a delete.
+    """
+    fields: dict = {}
+    if name is not None:
+        if not name.strip():
+            raise ValueError("menu item name must not be empty")
+        fields["name"] = name.strip()
+    if day is not None:
+        if isinstance(day, bool) or not isinstance(day, int):
+            raise ValueError("day must be a whole number")
+        if day < 1:
+            raise ValueError("day must be at least 1")
+        fields["day"] = day
+    effective_day = fields.get("day", existing.get("day"))
+    if menu_days is not None and (
+        isinstance(effective_day, bool)
+        or not isinstance(effective_day, int)
+        or effective_day < 1
+    ):
+        raise ValueError(f"day {effective_day!r} is not a valid day in the target menu")
+    if (
+        menu_days is not None
+        and isinstance(effective_day, int)
+        and not isinstance(effective_day, bool)
+        and effective_day > menu_days
+    ):
+        raise ValueError(
+            f"day {effective_day} is past the end of this menu, which has "
+            f"{menu_days} days"
+        )
+    if order_flag is not None:
+        if isinstance(order_flag, bool) or not isinstance(order_flag, int):
+            raise ValueError("order_flag must be a whole number")
+        fields["order_flag"] = order_flag
+    if recipe_uid is not UNSET:
+        if recipe_uid is not None and not str(recipe_uid).strip():
+            raise ValueError("recipe_uid must not be empty; pass null to clear")
+        fields["recipe_uid"] = recipe_uid
+    if type_uid is not None:
+        fields["type_uid"] = type_uid
+    if scale is not None:
+        fields["scale"] = scale if str(scale).strip() else None
+    if is_ingredient is not None:
+        if not isinstance(is_ingredient, bool):
+            raise ValueError("is_ingredient must be true or false")
+        fields["is_ingredient"] = is_ingredient
+    if menu_uid is not None:
+        if not str(menu_uid).strip():
+            raise ValueError("menu_uid must not be empty")
+        fields["menu_uid"] = str(menu_uid)
+    return update_record(existing, **fields)
 
 
 def items_of_active_menus(items: list[dict], menus: list[dict]) -> list[dict]:
