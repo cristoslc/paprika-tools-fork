@@ -657,6 +657,23 @@ def update_recipe_record(
     return record
 
 
+def set_recipe_trash(existing: dict, *, trashed: bool) -> dict:
+    """Return the full recipe record with in_trash set and a fresh hash.
+
+    Paprika has no true DELETE endpoint for recipes: a soft delete sets
+    ``in_trash: true`` on the full recipe and POSTs it, and restore sets
+    ``in_trash: false``. Every key of the live record survives and the
+    change-detection hash is replaced with a fresh 64-char hex value so sync
+    clients notice the state change.
+    """
+    if not isinstance(trashed, bool):
+        raise ValueError("trashed must be true or false")
+    record = dict(existing)
+    record["in_trash"] = trashed
+    record["hash"] = new_recipe_hash()
+    return record
+
+
 def resolve_recipe_categories(
     values: list[str],
     categories: list[dict],

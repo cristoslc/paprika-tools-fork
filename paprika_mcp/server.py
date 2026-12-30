@@ -2123,6 +2123,69 @@ def update_recipe(
     return {"result": True, "recipe": record}
 
 
+@mcp.tool()
+def delete_recipe(uid: str) -> dict:
+    """Soft-delete ONE recipe by uid (move it to Paprika's trash) and return it.
+
+    Paprika has no true DELETE endpoint and permanent delete is not exposed
+    here: the full live recipe is re-POSTed with `in_trash: true` and a fresh
+    64-char hex change-detection `hash`, every other field preserved. The
+    recipe index is invalidated for this uid immediately, so the trashed
+    recipe is hidden from search_recipes and list_recipes_summary at once and
+    the background worker refetches it as trashed. Restore it with
+    restore_recipe(uid). There is no bulk delete: this takes one explicit uid.
+
+    An unknown uid returns not_found; a recipe already in trash returns
+    already_in_trash; both write nothing. The server never logs recipe content.
+    """
+    client = _client()
+    existing, error = _recipe_for_edit(client, uid)
+    if error is not None:
+        return error
+    record_uid = str(existing.get("uid"))
+    if existing.get("in_trash") is True:
+        return {
+            "error": "already_in_trash",
+            "recipe_uid": record_uid,
+            "detail": f"recipe '{record_uid}' is already in trash",
+        }
+    record = planning.set_recipe_trash(existing, trashed=True)
+    client.save_recipe(record)
+    _recipe_index.invalidate(record_uid)
+    return {"result": True, "recipe": record}
+
+
+@mcp.tool()
+def restore_recipe(uid: str) -> dict:
+    """Restore ONE trashed recipe by uid (set in_trash false) and return it.
+
+    Takes the full live (trashed) recipe, sets `in_trash: false`, replaces the
+    change-detection `hash` with a fresh 64-char hex value, preserves every
+    other field, and re-POSTs the whole record to the per-uid endpoint. The
+    recipe index is invalidated for this uid, so the background worker
+    refetches it as active and search_recipes / list_recipes_summary show it
+    again. One explicit uid only; the server never logs recipe content.
+
+    An unknown uid returns not_found; a recipe that is not in trash returns
+    not_in_trash; both write nothing.
+    """
+    client = _client()
+    existing, error = _recipe_for_edit(client, uid)
+    if error is not None:
+        return error
+    record_uid = str(existing.get("uid"))
+    if existing.get("in_trash") is not True:
+        return {
+            "error": "not_in_trash",
+            "recipe_uid": record_uid,
+            "detail": f"recipe '{record_uid}' is not in trash",
+        }
+    record = planning.set_recipe_trash(existing, trashed=False)
+    client.save_recipe(record)
+    _recipe_index.invalidate(record_uid)
+    return {"result": True, "recipe": record}
+
+
 # --- read-only plan brief ---
 
 def _plan_recipe_entry(
