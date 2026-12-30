@@ -206,8 +206,16 @@ def update_meal_record(
     name: str | None = None,
     recipe_uid: object = UNSET,
     order_flag: int | None = None,
+    scale: str | None = None,
+    is_ingredient: bool | None = None,
 ) -> dict:
-    """Return a full replacement record with only the requested changes."""
+    """Return a full replacement record with only the requested changes.
+
+    Live meal entries carry ``scale`` (null or a serving scale) and
+    ``is_ingredient`` (bool) as well as the date, type, name, recipe link and
+    order_flag. Unpassed keys survive; ``scale=""`` clears the scale to null
+    and ``is_ingredient`` must be true or false.
+    """
     record = dict(existing)
     if date is not None:
         record["date"] = f"{parse_date(date).isoformat()} 00:00:00"
@@ -220,6 +228,12 @@ def update_meal_record(
         record["name"] = name
     if order_flag is not None:
         record["order_flag"] = order_flag
+    if scale is not None:
+        record["scale"] = scale if str(scale).strip() else None
+    if is_ingredient is not None:
+        if not isinstance(is_ingredient, bool):
+            raise ValueError("is_ingredient must be true or false")
+        record["is_ingredient"] = is_ingredient
     record["deleted"] = False
     return record
 

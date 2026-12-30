@@ -383,10 +383,16 @@ def update_meal_plan_entry(
     recipe_uid: str | None = None,
     clear_recipe: bool = False,
     order_flag: int | None = None,
+    scale: str | None = None,
+    is_ingredient: bool | None = None,
 ) -> dict:
     """Edit ONE meal plan entry by uid and return the changed entry.
 
-    Only the supplied fields change; the rest of the entry is preserved.
+    Only the supplied fields change; the rest of the entry is preserved,
+    including scale, is_ingredient and every other key of the live record.
+    `scale=""` clears the scale to null and `is_ingredient` must be true or
+    false. An unknown uid returns not_found and writes nothing.
+
     Args:
         uid: the entry uid from list_meal_plans/get_meals_for_date.
         date: new date (YYYY-MM-DD).
@@ -396,6 +402,8 @@ def update_meal_plan_entry(
             recipe's name is used.
         clear_recipe: true to remove the recipe link (text-only entry).
         order_flag: new display order.
+        scale: new serving scale; "" clears it to null.
+        is_ingredient: whether the entry is an ingredient (true or false).
     """
     client = _client()
     try:
@@ -421,14 +429,19 @@ def update_meal_plan_entry(
     new_name = name
     if recipe is not None and name is None:
         new_name = str(recipe.get("name") or "") or None
-    record = planning.update_meal_record(
-        existing,
-        date=date,
-        meal_type=meal_type_record,
-        name=new_name,
-        recipe_uid=new_recipe_uid,
-        order_flag=order_flag,
-    )
+    try:
+        record = planning.update_meal_record(
+            existing,
+            date=date,
+            meal_type=meal_type_record,
+            name=new_name,
+            recipe_uid=new_recipe_uid,
+            order_flag=order_flag,
+            scale=scale,
+            is_ingredient=is_ingredient,
+        )
+    except ValueError as exc:
+        return {"error": "invalid_meal_plan_entry", "detail": str(exc)}
     client.save_meal_plans([record])
     return {"result": True, "meal": record}
 
