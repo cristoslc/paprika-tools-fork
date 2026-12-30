@@ -211,6 +211,35 @@ def recipe_card(summary: dict, ingredient_preview: int = INGREDIENT_PREVIEW) -> 
     }
 
 
+def recipe_brief(summary: dict) -> dict:
+    """A linked recipe's summary and full ingredient lines from the index.
+
+    Unlike ``recipe_card`` (which previews the first five ingredient lines),
+    this keeps every ingredient line so the plan brief can account for each
+    one against the pantry. Directions, notes and photos are not in the index.
+    """
+    ingredients = [
+        line.strip()
+        for line in str(summary.get("_ingredients") or "").splitlines()
+        if line.strip()
+    ]
+    rating = summary.get("rating")
+    return {
+        "uid": summary.get("uid"),
+        "name": _clean(summary.get("name")),
+        "categories": list(summary.get("categories") or []),
+        "rating": rating if isinstance(rating, (int, float)) and rating > 0 else None,
+        "total_time": _clean(summary.get("total_time")),
+        "servings": _clean(summary.get("servings")),
+        "difficulty": _clean(summary.get("difficulty")),
+        "source": _clean(summary.get("source")),
+        "hash": summary.get("hash"),
+        "in_trash": bool(summary.get("in_trash")),
+        "ingredients": ingredients,
+        "ingredient_count": len(ingredients),
+    }
+
+
 def _matches(
     summary: dict,
     terms: list[str],
@@ -823,6 +852,55 @@ class RecipeIndex:
                 status["last_error"] = "stub refresh failed"
             return list(self._recipes.values()), status
 
+    def _freshness(self, status: dict) -> dict:
+        """The coverage and freshness block carried by index read results."""
+        return {
+            "indexed": status["indexed"],
+            "pending": status["pending"],
+            "failed": status["failed"],
+            "complete": status["complete"],
+            "note": self._note(status),
+            "index_source": status["index_source"],
+            "refreshed_at": status["refreshed_at"],
+            "snapshot_recipes": status["snapshot_recipes"],
+            "snapshot": status["snapshot"],
+        }
+
+    def _unavailable_freshness(self) -> dict:
+        with self._lock:
+            status = self._status_locked()
+            if status["last_error"] is None:
+                status["last_error"] = "the recipe index is still starting"
+            return self._freshness(status)
+
+    def plan_recipes(self, uids: list[str]) -> dict:
+        """Linked recipe briefs from the index plus the index freshness state.
+
+        Read-only and never fetches a recipe body: a uid the index does not
+        hold maps to None (the caller reports it as not indexed beside the
+        index note). When the index is unavailable (still starting with no
+        saved entries), every uid maps to None and the freshness carries the
+        note instead of raising.
+        """
+        unique = list(
+            dict.fromkeys(str(u).strip() for u in uids if str(u or "").strip())
+        )
+        try:
+            summaries, status = self._snapshot()
+        except RuntimeError:
+            return {
+                "recipes": {uid: None for uid in unique},
+                "index": self._unavailable_freshness(),
+            }
+        by_uid = {str(s.get("uid")): s for s in summaries}
+        return {
+            "recipes": {
+                uid: (recipe_brief(by_uid[uid]) if uid in by_uid else None)
+                for uid in unique
+            },
+            "index": self._freshness(status),
+        }
+
     def search(
         self,
         query: str | None = None,
@@ -842,15 +920,7 @@ class RecipeIndex:
             "recipes": cards,
             "count": len(cards),
             "total_matches": total,
-            "indexed": status["indexed"],
-            "pending": status["pending"],
-            "failed": status["failed"],
-            "complete": status["complete"],
-            "note": self._note(status),
-            "index_source": status["index_source"],
-            "refreshed_at": status["refreshed_at"],
-            "snapshot_recipes": status["snapshot_recipes"],
-            "snapshot": status["snapshot"],
+            **self._freshness(status),
         }
 
     def list_summaries(
@@ -873,13 +943,5 @@ class RecipeIndex:
             "total": total,
             "offset": offset,
             "limit": limit,
-            "indexed": status["indexed"],
-            "pending": status["pending"],
-            "failed": status["failed"],
-            "complete": status["complete"],
-            "note": self._note(status),
-            "index_source": status["index_source"],
-            "refreshed_at": status["refreshed_at"],
-            "snapshot_recipes": status["snapshot_recipes"],
-            "snapshot": status["snapshot"],
+            **self._freshness(status),
         }

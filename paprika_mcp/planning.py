@@ -432,6 +432,63 @@ def create_grocery_aisle_record(*, name: str, order_flag: int = 0) -> dict:
     }
 
 
+def normalize_match_text(value: object) -> str:
+    """Lowercase and collapse punctuation/whitespace for advisory name matching."""
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).split())
+
+
+def pantry_matches(ingredient_line: str, pantry_items: list[dict]) -> list[dict]:
+    """In-stock pantry items whose ingredient phrase appears in the line.
+
+    Advisory whole-word phrase match: both sides are lowercased with
+    punctuation collapsed to spaces, and a pantry item matches when its
+    normalized ingredient text appears as a whole-word phrase inside the
+    normalized line. Deleted and out-of-stock items never match. The order is
+    deterministic by ingredient text then uid.
+    """
+    haystack = f" {normalize_match_text(ingredient_line)} "
+    matches: list[dict] = []
+    for item in pantry_items:
+        if item.get("deleted"):
+            continue
+        if not item.get("in_stock", True):
+            continue
+        key = normalize_match_text(item.get("ingredient"))
+        if key and f" {key} " in haystack:
+            matches.append(item)
+    return sorted(
+        matches,
+        key=lambda item: (
+            str(item.get("ingredient") or ""),
+            str(item.get("uid") or ""),
+        ),
+    )
+
+
+def annotate_ingredient_lines(
+    ingredient_lines: list[str], pantry_items: list[dict]
+) -> list[dict]:
+    """Every ingredient line with matched pantry items or an explicit miss.
+
+    No line is ever dropped: a line with no pantry match is kept with
+    ``matched: false`` and an empty ``pantry_matches`` list.
+    """
+    annotated: list[dict] = []
+    for raw in ingredient_lines:
+        line = str(raw).strip()
+        if not line:
+            continue
+        matches = pantry_matches(line, pantry_items)
+        annotated.append(
+            {
+                "line": line,
+                "matched": bool(matches),
+                "pantry_matches": matches,
+            }
+        )
+    return annotated
+
+
 def duplicate_named(
     records: list[dict], name: str, *, exclude_uid: str | None = None
 ) -> list[dict]:

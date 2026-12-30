@@ -1638,6 +1638,147 @@ def delete_meal_type(uid: str) -> dict:
     return {"result": True, "meal_type": record}
 
 
+# --- read-only plan brief ---
+
+def _plan_recipe_entry(
+    recipe_uid: str | None,
+    recipes_by_uid: dict,
+    pantry_items: list[dict],
+) -> tuple[str, dict | None]:
+    """Shape one meal's linked recipe: summary, annotated lines, status."""
+    uid = str(recipe_uid or "").strip()
+    if not uid:
+        return "no_recipe", None
+    brief = recipes_by_uid.get(uid)
+    if brief is None:
+        return "not_indexed", None
+    if brief.get("in_trash"):
+        return "trashed", None
+    lines = planning.annotate_ingredient_lines(
+        brief.get("ingredients") or [], pantry_items
+    )
+    matched = sum(1 for line in lines if line["matched"])
+    recipe = {
+        "summary": {
+            "uid": brief.get("uid"),
+            "name": brief.get("name"),
+            "categories": brief.get("categories") or [],
+            "rating": brief.get("rating"),
+            "total_time": brief.get("total_time"),
+            "servings": brief.get("servings"),
+            "difficulty": brief.get("difficulty"),
+            "source": brief.get("source"),
+            "hash": brief.get("hash"),
+        },
+        "ingredient_lines": lines,
+        "ingredient_count": len(lines),
+        "matched_ingredient_count": matched,
+        "unmatched_ingredient_count": len(lines) - matched,
+    }
+    return "ok", recipe
+
+
+@mcp.tool()
+def get_plan_brief(start_date: str, end_date: str) -> dict:
+    """Read-only meal-plan brief over a date range, with recipes and pantry matches.
+
+    One composite read that bundles the current plan with each linked recipe's
+    summary and ingredient lines and flags which ingredients are already in
+    the pantry. It is read-only and writes nothing.
+
+    Dates are inclusive and must be YYYY-MM-DD; an invalid date returns
+    invalid_date and a start after end returns invalid_date_range, both without
+    any Paprika read. Soft-deleted meal-plan entries are excluded (as in
+    list_meal_plans), and each meal entry carries its `meal_type_name`.
+
+    Linked recipes come from the warm recipe index, not one get_recipe call per
+    meal: `recipe_status` is "ok" (with `summary`, `ingredient_lines` and the
+    matched/unmatched counts), "no_recipe" for a text-only entry, "trashed" for
+    a trashed recipe, or "not_indexed" when the index does not hold that uid
+    yet (the `index` block's note says why the answer may be incomplete).
+    `index` carries the recipe index freshness: indexed, pending, failed,
+    complete, note, index_source, refreshed_at, snapshot_recipes and snapshot.
+
+    Pantry matching is advisory and deterministic: an ingredient line is
+    matched when an in-stock pantry item's normalized ingredient phrase (case-
+    insensitive, whole-word, punctuation collapsed to spaces) appears inside
+    the normalized line. Every ingredient line is listed either with `matched`
+    true and its `pantry_matches`, or explicitly `matched` false with an empty
+    list; no line is dropped. Out-of-stock items never match.
+
+    Args:
+        start_date: inclusive first day (YYYY-MM-DD).
+        end_date: inclusive last day (YYYY-MM-DD).
+    """
+    try:
+        start = planning.parse_date(start_date)
+        end = planning.parse_date(end_date)
+    except ValueError as exc:
+        return {"error": "invalid_date", "detail": str(exc)}
+    if start > end:
+        return {
+            "error": "invalid_date_range",
+            "detail": (
+                f"start_date {start.isoformat()} is after "
+                f"end_date {end.isoformat()}"
+            ),
+        }
+    client = _client()
+    meals = planning.active(client.list_meal_plans())
+    names_by_uid = planning.meal_type_names(client.list_meal_types())
+    pantry_items = [
+        item
+        for item in planning.active(client.list_pantry_items())
+        if item.get("in_stock", True)
+    ]
+    in_range: list[dict] = []
+    for meal in meals:
+        meal_date_str = str(meal.get("date", "")).split(" ")[0]
+        try:
+            meal_date = planning.parse_date(meal_date_str)
+        except ValueError:
+            continue
+        if start <= meal_date <= end:
+            in_range.append(meal)
+    in_range.sort(
+        key=lambda meal: (
+            str(meal.get("date", "")),
+            meal.get("order_flag")
+            if isinstance(meal.get("order_flag"), int)
+            and not isinstance(meal.get("order_flag"), bool)
+            else 0,
+            str(meal.get("name") or ""),
+            str(meal.get("uid") or ""),
+        )
+    )
+    recipe_uids = [
+        str(meal.get("recipe_uid") or "").strip() for meal in in_range
+    ]
+    index_result = _recipe_index.plan_recipes(recipe_uids)
+    recipes_by_uid = index_result["recipes"]
+    entries: list[dict] = []
+    for meal in in_range:
+        entry = dict(meal)
+        entry["meal_type_name"] = planning.meal_type_label(meal, names_by_uid)
+        status, recipe = _plan_recipe_entry(
+            meal.get("recipe_uid"), recipes_by_uid, pantry_items
+        )
+        entry["recipe_status"] = status
+        entry["recipe"] = recipe
+        entries.append(entry)
+    return {
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+        "count": len(entries),
+        "meals": entries,
+        "pantry": {
+            "in_stock_items": len(pantry_items),
+            "matching": "advisory whole-word phrase match on normalized text",
+        },
+        "index": index_result["index"],
+    }
+
+
 def main() -> None:
     settings = get_settings()
     mcp.run(transport="http", host="127.0.0.1", port=settings.paprika_port)
