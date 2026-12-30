@@ -1866,6 +1866,263 @@ def delete_meal_type(uid: str) -> dict:
     return {"result": True, "meal_type": record}
 
 
+# --- recipe writes ---
+# Paprika writes a recipe whole to POST /v2/sync/recipe/<uid>/ (one gzipped
+# object, not an array). Creates build every documented field with defaults;
+# updates merge into the live record fetched from get_recipe so iOS/server
+# extras (servings_min/max, prep/cook/total_minutes, cookbook_uid,
+# metadata_version, photo fields, photo_url, created, on_grocery_list,
+# in_trash, ...) survive. Every successful write recomputes the change-detection
+# hash and invalidates the recipe index for that uid so search and summaries
+# never serve a stale version. Recipe content is never logged or written
+# anywhere by this server.
+
+def _recipe_for_edit(
+    client: PaprikaClient, uid: str
+) -> tuple[dict | None, dict | None]:
+    """Fetch one full live recipe for editing; unknown uid returns not_found."""
+    uid_text = str(uid or "").strip()
+    if not uid_text:
+        return None, {
+            "error": "not_found",
+            "detail": f"recipe '{uid_text}' not found",
+        }
+    try:
+        recipe = client.get_recipe(uid_text)
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        if isinstance(exc, KeyError) or status == 404:
+            return None, {
+                "error": "not_found",
+                "detail": f"recipe '{uid_text}' not found",
+            }
+        return None, {
+            "error": "recipe_lookup_failed",
+            "recipe_uid": uid_text,
+            "detail": type(exc).__name__,
+        }
+    if not isinstance(recipe, dict) or not recipe:
+        return None, {
+            "error": "not_found",
+            "detail": f"recipe '{uid_text}' not found",
+        }
+    if not str(recipe.get("uid") or "").strip():
+        return None, {
+            "error": "recipe_lookup_failed",
+            "recipe_uid": uid_text,
+            "detail": "live recipe is missing its uid",
+        }
+    return recipe, None
+
+
+def _resolved_recipe_categories(
+    client: PaprikaClient,
+    categories: list[str],
+    existing: list[object] | None = None,
+) -> tuple[list[str] | None, dict | None]:
+    try:
+        account_categories = client.list_categories()
+        return (
+            planning.resolve_recipe_categories(
+                categories, account_categories, existing=existing
+            ),
+            None,
+        )
+    except ValueError as exc:
+        return None, {"error": "invalid_recipe", "detail": str(exc)}
+
+
+@mcp.tool()
+def create_recipe(
+    name: str,
+    ingredients: str = "",
+    directions: str = "",
+    description: str = "",
+    notes: str = "",
+    nutritional_info: str = "",
+    servings: str = "",
+    difficulty: str = "",
+    prep_time: str = "",
+    cook_time: str = "",
+    total_time: str = "",
+    rating: int = 0,
+    categories: list[str] | None = None,
+    source: str = "",
+    source_url: str = "",
+    image_url: str = "",
+    on_favorites: bool = False,
+    is_pinned: bool = False,
+    scale: str | None = None,
+) -> dict:
+    """Create ONE recipe and return the complete created record.
+
+    Sends one full recipe object (the per-uid endpoint replaces the whole
+    record) with an uppercase UUID4 uid, Paprika's documented defaults for
+    unused text (""), rating 0, categories [], booleans false, photo fields
+    empty/null, photo_url null, on_grocery_list null, in_trash false, the
+    current timestamp for created, and a fresh 64-char lowercase hex hash.
+
+    `categories` is a list of category names or UIDs; known values resolve to
+    the account's category UIDs (Paprika 4's live shape) and unknown values are
+    stored as given. `scale=""` is stored as null. A blank name, non-text
+    field, rating outside 0-5 or non-bool flag returns invalid_recipe and
+    writes nothing. There is no photo upload or delete tool and no bulk create.
+
+    On success the recipe index is invalidated for the new uid so search and
+    summaries refresh in the background; the server never logs recipe content.
+    """
+    client = _client()
+    resolved_categories: list[str] = []
+    if categories is not None and categories:
+        resolved, error = _resolved_recipe_categories(client, categories)
+        if error is not None:
+            return error
+        resolved_categories = resolved or []
+    try:
+        record = planning.create_recipe_record(
+            name=name,
+            ingredients=ingredients,
+            directions=directions,
+            description=description,
+            notes=notes,
+            nutritional_info=nutritional_info,
+            servings=servings,
+            difficulty=difficulty,
+            prep_time=prep_time,
+            cook_time=cook_time,
+            total_time=total_time,
+            rating=rating,
+            categories=resolved_categories if categories is not None else [],
+            source=source,
+            source_url=source_url,
+            image_url=image_url,
+            on_favorites=on_favorites,
+            is_pinned=is_pinned,
+            scale=scale,
+        )
+    except ValueError as exc:
+        return {"error": "invalid_recipe", "detail": str(exc)}
+    client.save_recipe(record)
+    _recipe_index.invalidate(str(record["uid"]))
+    return {"result": True, "recipe": record}
+
+
+@mcp.tool()
+def update_recipe(
+    uid: str,
+    name: str | None = None,
+    ingredients: str | None = None,
+    directions: str | None = None,
+    description: str | None = None,
+    notes: str | None = None,
+    nutritional_info: str | None = None,
+    servings: str | None = None,
+    difficulty: str | None = None,
+    prep_time: str | None = None,
+    cook_time: str | None = None,
+    total_time: str | None = None,
+    rating: int | None = None,
+    categories: list[str] | None = None,
+    source: str | None = None,
+    source_url: str | None = None,
+    image_url: str | None = None,
+    on_favorites: bool | None = None,
+    is_pinned: bool | None = None,
+    scale: str | None = None,
+) -> dict:
+    """Edit ONE recipe by uid and return the complete changed recipe.
+
+    Fetches the full live recipe, merges only the supplied fields, and POSTs
+    the whole merged object, so every unpassed field survives — including iOS
+    and server extras (servings_min/max, prep/cook/total_minutes,
+    cookbook_uid, metadata_version, photo fields, photo_url, created,
+    on_grocery_list, in_trash). The change-detection `hash` is always replaced
+    with a fresh 64-char lowercase hex value. An empty string clears a text
+    field; `scale=""` clears the scale to null; `categories` replaces the list
+    while preserving the live record's shape: if the live categories use
+    category UIDs (Paprika 4), known names resolve to UIDs; if the live list
+    uses names (older records), known UIDs resolve to names; unknown values
+    pass through as given.
+
+    An unknown uid returns not_found and writes nothing; naming no field
+    returns no_changes; a blank name, wrong type, rating outside 0-5 or
+    non-bool flag returns invalid_recipe and writes nothing. Recipe photos
+    and permanent delete have no tools here. On success the recipe index is
+    invalidated for this uid so search and summaries are never stale, and the
+    server never logs recipe content.
+    """
+    fields = (
+        name,
+        ingredients,
+        directions,
+        description,
+        notes,
+        nutritional_info,
+        servings,
+        difficulty,
+        prep_time,
+        cook_time,
+        total_time,
+        rating,
+        categories,
+        source,
+        source_url,
+        image_url,
+        on_favorites,
+        is_pinned,
+        scale,
+    )
+    if all(value is None for value in fields):
+        return {
+            "error": "no_changes",
+            "detail": "update_recipe needs at least one field to change",
+        }
+    client = _client()
+    existing, error = _recipe_for_edit(client, uid)
+    if error is not None:
+        return error
+    resolved_categories: list[str] | None = None
+    if categories is not None:
+        live_categories = existing.get("categories")
+        resolved, error = _resolved_recipe_categories(
+            client,
+            categories,
+            existing=live_categories if isinstance(live_categories, list) else None,
+        )
+        if error is not None:
+            return error
+        resolved_categories = resolved
+    try:
+        record = planning.update_recipe_record(
+            existing,
+            name=name,
+            ingredients=ingredients,
+            directions=directions,
+            description=description,
+            notes=notes,
+            nutritional_info=nutritional_info,
+            servings=servings,
+            difficulty=difficulty,
+            prep_time=prep_time,
+            cook_time=cook_time,
+            total_time=total_time,
+            rating=rating,
+            categories=resolved_categories,
+            source=source,
+            source_url=source_url,
+            image_url=image_url,
+            on_favorites=on_favorites,
+            is_pinned=is_pinned,
+            scale=scale,
+        )
+    except ValueError as exc:
+        return {"error": "invalid_recipe", "detail": str(exc)}
+    client.save_recipe(record)
+    _recipe_index.invalidate(str(record.get("uid") or uid))
+    return {"result": True, "recipe": record}
+
+
 # --- read-only plan brief ---
 
 def _plan_recipe_entry(

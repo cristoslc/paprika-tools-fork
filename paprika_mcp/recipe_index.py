@@ -780,6 +780,39 @@ class RecipeIndex:
         # Nothing left to fetch: save whatever was verified, complete or not.
         self._save_snapshot()
 
+    def invalidate(self, uid: str) -> None:
+        """Drop one recipe's cached summary and re-check it in the background.
+
+        Called after any recipe write (create, update, trash, restore) so
+        search_recipes and list_recipes_summary never serve a stale version:
+        the expired summary is removed immediately, so an edited or trashed
+        recipe cannot be returned from the old cache, and the stub check is
+        marked stale so the background worker compares hashes with Paprika and
+        refetches the recipe. The saved snapshot is rewritten at once without
+        the expired summary (marked not complete) so a restart cannot resurrect
+        it, and the completed refetch writes the fresh index. A write that
+        touches an unknown uid still forces a stub re-check and is harmless.
+        """
+        uid_text = str(uid or "").strip()
+        if not uid_text:
+            return
+        with self._lock:
+            self._recipes.pop(uid_text, None)
+            self._stub_hashes.pop(uid_text, None)
+            self._failed.pop(uid_text, None)
+            self._attempts.pop(uid_text, None)
+            try:
+                self._queue.remove(uid_text)
+            except ValueError:
+                pass
+            # An in-flight fetch of this uid must not write its old result:
+            # removing the uid from _stub_hashes makes the worker skip it.
+            self._stubs_checked_at = None
+            self._snapshot_loaded = False
+            self._version += 1
+            self._ensure_worker_locked()
+        self._save_snapshot()
+
     # --- read side ---
 
     def _status_locked(self) -> dict:

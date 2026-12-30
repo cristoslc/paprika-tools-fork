@@ -13,8 +13,10 @@ with synthetic fixtures. The server layer does the lookups and the POSTs.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import date as Date
+from datetime import datetime
 from uuid import uuid4
 
 MEAL_TYPES = {0: "Breakfast", 1: "Lunch", 2: "Dinner", 3: "Snack"}
@@ -434,6 +436,297 @@ def items_of_active_menus(items: list[dict], menus: list[dict]) -> list[dict]:
     return [
         item for item in active(items) if str(item.get("menu_uid")) in live
     ]
+
+
+def new_recipe_hash() -> str:
+    """A fresh 64-char lowercase hex change-detection hash for one recipe write.
+
+    Paprika documents the recipe ``hash`` as SHA256(UUID4) by default and the
+    API reference states that any 64-char hex string is accepted and the hash
+    must simply change whenever recipe content changes. This is that default:
+    a fresh SHA256 of a random UUID4, never reused across writes.
+    """
+    return hashlib.sha256(str(uuid4()).encode("utf-8")).hexdigest()
+
+
+def _recipe_text(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be text")
+    return value
+
+
+def _recipe_bool(value: object, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field} must be true or false")
+    return value
+
+
+def _recipe_rating(value: object) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value <= 5
+    ):
+        raise ValueError("rating must be a whole number from 0 to 5")
+    return value
+
+
+def _recipe_categories(value: object) -> list[str]:
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item.strip() for item in value
+    ):
+        raise ValueError("categories must be a list of non-empty category names or UIDs")
+    return list(value)
+
+
+def _recipe_scale(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("scale must be text or null")
+    return value if value.strip() else None
+
+
+def create_recipe_record(
+    *,
+    uid: str | None = None,
+    name: str,
+    ingredients: str = "",
+    directions: str = "",
+    description: str = "",
+    notes: str = "",
+    nutritional_info: str = "",
+    servings: str = "",
+    difficulty: str = "",
+    prep_time: str = "",
+    cook_time: str = "",
+    total_time: str = "",
+    rating: int = 0,
+    categories: list[str] | None = None,
+    source: str = "",
+    source_url: str = "",
+    image_url: str = "",
+    on_favorites: bool = False,
+    is_pinned: bool = False,
+    scale: str | None = None,
+    created: str | None = None,
+    recipe_hash: str | None = None,
+) -> dict:
+    """Build a complete new recipe record with Paprika's documented defaults.
+
+    The per-uid endpoint replaces the whole recipe, so a create sends every
+    documented field: a caller-supplied name and fields, empty strings for
+    unused text, rating 0, categories [], booleans false, photo fields empty
+    or null, a fresh uppercase UUID4 uid, the current timestamp for created
+    and a fresh 64-char hex hash. The server owns photo uploads and permanent
+    delete, so no photo or deleted field is built here.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("recipe name must not be empty")
+    text_fields = {
+        "ingredients": ingredients,
+        "directions": directions,
+        "description": description,
+        "notes": notes,
+        "nutritional_info": nutritional_info,
+        "servings": servings,
+        "difficulty": difficulty,
+        "prep_time": prep_time,
+        "cook_time": cook_time,
+        "total_time": total_time,
+        "source": source,
+        "source_url": source_url,
+        "image_url": image_url,
+    }
+    for field, value in text_fields.items():
+        _recipe_text(value, field)
+    validated = {
+        "rating": _recipe_rating(rating),
+        "categories": _recipe_categories([] if categories is None else categories),
+        "on_favorites": _recipe_bool(on_favorites, "on_favorites"),
+        "is_pinned": _recipe_bool(is_pinned, "is_pinned"),
+        "scale": _recipe_scale(scale),
+    }
+    if created is None:
+        created = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        _recipe_text(created, "created")
+    record_uid = new_uid() if uid is None else str(uid).strip()
+    if not record_uid:
+        raise ValueError("recipe uid must not be empty")
+    return {
+        "uid": record_uid,
+        "name": name.strip(),
+        "ingredients": text_fields["ingredients"],
+        "directions": text_fields["directions"],
+        "description": text_fields["description"],
+        "notes": text_fields["notes"],
+        "nutritional_info": text_fields["nutritional_info"],
+        "servings": text_fields["servings"],
+        "difficulty": text_fields["difficulty"],
+        "prep_time": text_fields["prep_time"],
+        "cook_time": text_fields["cook_time"],
+        "total_time": text_fields["total_time"],
+        "rating": validated["rating"],
+        "categories": validated["categories"],
+        "source": text_fields["source"],
+        "source_url": text_fields["source_url"],
+        "image_url": text_fields["image_url"],
+        "photo": "",
+        "photo_hash": "",
+        "photo_large": None,
+        "photo_url": None,
+        "hash": new_recipe_hash() if recipe_hash is None else recipe_hash,
+        "created": created,
+        "on_favorites": validated["on_favorites"],
+        "on_grocery_list": None,
+        "in_trash": False,
+        "is_pinned": validated["is_pinned"],
+        "scale": validated["scale"],
+    }
+
+
+def update_recipe_record(
+    existing: dict,
+    *,
+    name: str | None = None,
+    ingredients: str | None = None,
+    directions: str | None = None,
+    description: str | None = None,
+    notes: str | None = None,
+    nutritional_info: str | None = None,
+    servings: str | None = None,
+    difficulty: str | None = None,
+    prep_time: str | None = None,
+    cook_time: str | None = None,
+    total_time: str | None = None,
+    rating: int | None = None,
+    categories: list[str] | None = None,
+    source: str | None = None,
+    source_url: str | None = None,
+    image_url: str | None = None,
+    on_favorites: bool | None = None,
+    is_pinned: bool | None = None,
+    scale: str | None = None,
+) -> dict:
+    """Return a full replacement recipe with only the supplied fields changed.
+
+    Paprika replaces the whole recipe on every write, so the edit starts from
+    the full live record and keeps every key the caller did not name: iOS and
+    server extras such as servings_min/max, prep/cook/total_minutes,
+    cookbook_uid, metadata_version, photo fields, photo_url, created,
+    on_grocery_list and in_trash survive the merge. The change-detection
+    ``hash`` is always replaced with a fresh 64-char hex value. ``scale=""``
+    clears the scale to null. ``categories`` is written as given (the server
+    resolves names against the account's categories before calling this).
+    """
+    record = dict(existing)
+    if name is not None:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("recipe name must not be empty")
+        record["name"] = name.strip()
+    text_fields = (
+        ("ingredients", ingredients),
+        ("directions", directions),
+        ("description", description),
+        ("notes", notes),
+        ("nutritional_info", nutritional_info),
+        ("servings", servings),
+        ("difficulty", difficulty),
+        ("prep_time", prep_time),
+        ("cook_time", cook_time),
+        ("total_time", total_time),
+        ("source", source),
+        ("source_url", source_url),
+        ("image_url", image_url),
+    )
+    for field, value in text_fields:
+        if value is not None:
+            record[field] = _recipe_text(value, field)
+    if rating is not None:
+        record["rating"] = _recipe_rating(rating)
+    if categories is not None:
+        record["categories"] = _recipe_categories(categories)
+    if on_favorites is not None:
+        record["on_favorites"] = _recipe_bool(on_favorites, "on_favorites")
+    if is_pinned is not None:
+        record["is_pinned"] = _recipe_bool(is_pinned, "is_pinned")
+    if scale is not None:
+        record["scale"] = _recipe_scale(scale)
+    record["hash"] = new_recipe_hash()
+    return record
+
+
+def resolve_recipe_categories(
+    values: list[str],
+    categories: list[dict],
+    existing: list[object] | None = None,
+) -> list[str]:
+    """Resolve a recipe's category list while preserving the live list shape.
+
+    Live Paprika 4 recipes store category UIDs while older records store
+    category names. When ``existing`` is given, its shape decides the output:
+    a recipe holding UIDs gets UIDs, one holding names gets names. For a new
+    recipe (or a live list with no known category) names resolve to UIDs when
+    they match an active category, matching the live Paprika 4 shape. Known
+    UIDs and names are canonicalized in the chosen shape; a value matching no
+    active category is passed through as given. Order is preserved and
+    duplicates are removed. A blank or non-text value raises ValueError.
+    """
+    if not isinstance(values, list) or not all(
+        isinstance(item, str) and item.strip() for item in values
+    ):
+        raise ValueError("categories must be a list of non-empty category names or UIDs")
+    cleaned: list[str] = []
+    for raw in values:
+        text = raw.strip()
+        if text not in cleaned:
+            cleaned.append(text)
+    by_uid: dict[str, dict] = {}
+    by_name: dict[str, dict] = {}
+    for category in active(categories):
+        uid = str(category.get("uid") or "")
+        name = str(category.get("name") or "")
+        if uid:
+            by_uid[uid] = category
+            by_uid[uid.casefold()] = category
+        if name:
+            by_name[name.casefold()] = category
+    shape: str | None = None
+    if isinstance(existing, (list, tuple)):
+        for value in existing:
+            text = str(value)
+            if text in by_uid or text.casefold() in by_uid:
+                shape = "uid"
+                break
+        if shape is None:
+            for value in existing:
+                if str(value).casefold() in by_name:
+                    shape = "name"
+                    break
+    if shape is None:
+        for value in cleaned:
+            if (
+                value in by_uid
+                or value.casefold() in by_uid
+                or value.casefold() in by_name
+            ):
+                shape = "uid"
+                break
+    resolved: list[str] = []
+    for value in cleaned:
+        match = by_uid.get(value) or by_uid.get(value.casefold())
+        if match is None:
+            match = by_name.get(value.casefold())
+        if match is None:
+            rendered = value
+        elif shape == "name":
+            rendered = str(match.get("name") or value)
+        else:
+            rendered = str(match.get("uid") or value)
+        if rendered not in resolved:
+            resolved.append(rendered)
+    return resolved
 
 
 def mark_deleted(record: dict) -> dict:
