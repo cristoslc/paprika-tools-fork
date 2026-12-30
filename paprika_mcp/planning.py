@@ -13,10 +13,13 @@ with synthetic fixtures. The server layer does the lookups and the POSTs.
 
 from __future__ import annotations
 
+import re
 from datetime import date as Date
 from uuid import uuid4
 
 MEAL_TYPES = {0: "Breakfast", 1: "Lunch", 2: "Dinner", 3: "Snack"}
+BUILTIN_MEAL_TYPE_ORIGINALS = (0, 1, 2, 3)
+_HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 UNSET = object()
 
 
@@ -105,6 +108,63 @@ def meal_type_label(meal: dict, names_by_uid: dict[str, str]) -> str:
     if type_uid and type_uid in names_by_uid:
         return names_by_uid[type_uid]
     return MEAL_TYPES.get(meal.get("type"), "Unknown")
+
+
+def is_builtin_meal_type(record: dict) -> bool:
+    """True for the four built-in meal types (original_type 0-3).
+
+    Built-ins are named by the app and cannot be edited or deleted here;
+    custom types carry ``original_type: None`` and may be changed.
+    """
+    original = record.get("original_type")
+    return (
+        isinstance(original, int)
+        and not isinstance(original, bool)
+        and original in BUILTIN_MEAL_TYPE_ORIGINALS
+    )
+
+
+def normalize_meal_type_color(color: str) -> str:
+    """Validate a hex colour like #4A90D9 and return it uppercase."""
+    text = str(color).strip()
+    if not _HEX_COLOR.fullmatch(text):
+        raise ValueError("color must be a hex colour like #4A90D9")
+    return text.upper()
+
+
+def create_meal_type_record(
+    *,
+    name: str,
+    color: str = "#808080",
+    export_all_day: bool = False,
+    export_time: int = 0,
+    order_flag: int = 0,
+) -> dict:
+    """Build a new custom meal-type record.
+
+    Custom types carry uid, name, original_type (None), color (hex),
+    export_all_day (bool), export_time (int seconds) and order_flag. The four
+    built-in types use original_type 0-3 and are never built here.
+    """
+    if not name.strip():
+        raise ValueError("meal type name must not be empty")
+    if not isinstance(export_all_day, bool):
+        raise ValueError("export_all_day must be true or false")
+    if (
+        isinstance(export_time, bool)
+        or not isinstance(export_time, int)
+        or export_time < 0
+    ):
+        raise ValueError("export_time must be a non-negative whole number of seconds")
+    return {
+        "uid": new_uid(),
+        "name": name.strip(),
+        "original_type": None,
+        "color": normalize_meal_type_color(color),
+        "export_all_day": export_all_day,
+        "export_time": export_time,
+        "order_flag": order_flag,
+    }
 
 
 def meal_type_candidates(types: list[dict]) -> list[dict]:

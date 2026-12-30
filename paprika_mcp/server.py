@@ -314,7 +314,10 @@ def _in_same_slot(meal: dict, meal_type: dict) -> bool:
 def list_meal_types() -> list[dict]:
     """List the account's meal types (Breakfast, Lunch, Dinner, Snacks, custom).
 
-    Use the `name` as the meal_type argument of the meal-plan write tools.
+    Soft-deleted meal types are excluded. Use the `name` as the meal_type
+    argument of the meal-plan write tools. Built-in types carry original_type
+    0-3 and cannot be edited or deleted; custom meal types (original_type null)
+    can be changed with update_meal_type or removed with delete_meal_type.
     """
     return planning.active(_client().list_meal_types())
 
@@ -1399,6 +1402,240 @@ def delete_pantry_item(uid: str) -> dict:
     record = planning.mark_deleted(existing)
     client.save_pantry_items([record])
     return {"result": True, "pantry_item": record}
+
+
+# --- meal type writes ---
+
+def _meal_type_target(
+    types: list[dict], requested: str
+) -> tuple[dict | None, dict | None]:
+    """Resolve one meal type by uid, else by a unique name; never guess."""
+    active_types = planning.active(types)
+    available = sorted(str(t.get("name")) for t in active_types)
+    text = str(requested or "").strip()
+    by_uid = [t for t in active_types if text and str(t.get("uid")) == text]
+    if len(by_uid) == 1:
+        return by_uid[0], None
+    if len(by_uid) > 1:
+        return None, {
+            "error": "ambiguous_meal_type",
+            "requested": text,
+            "candidates": planning.meal_type_candidates(by_uid),
+            "available": available,
+        }
+    if not text:
+        return None, {
+            "error": "unknown_meal_type",
+            "requested": text,
+            "available": available,
+        }
+    match, candidates = planning.resolve_meal_type(active_types, text)
+    if match is not None:
+        return match, None
+    if candidates:
+        return None, {
+            "error": "ambiguous_meal_type",
+            "requested": text,
+            "candidates": planning.meal_type_candidates(candidates),
+            "available": available,
+        }
+    return None, {
+        "error": "unknown_meal_type",
+        "requested": text,
+        "available": available,
+    }
+
+
+def _builtin_meal_type_error(target: dict) -> dict:
+    name = target.get("name")
+    original = target.get("original_type")
+    return {
+        "error": "builtin_meal_type",
+        "meal_type": {
+            "uid": target.get("uid"),
+            "name": name,
+            "original_type": original,
+        },
+        "detail": (
+            f"'{name}' is a built-in meal type (original_type {original}); "
+            "built-in meal types cannot be edited or deleted"
+        ),
+    }
+
+
+@mcp.tool()
+def create_meal_type(
+    name: str,
+    color: str = "#808080",
+    export_all_day: bool = False,
+    export_time: int = 0,
+    order_flag: int | None = None,
+) -> dict:
+    """Create ONE custom meal type and return it.
+
+    A name that already exists among active meal types (case-insensitive)
+    creates nothing and returns the existing candidates, because a duplicate
+    name would make later meal-type lookups ambiguous. Built-in meal types
+    (original_type 0-3) live in the account already and cannot be recreated
+    here. The created custom type carries uid (uppercase UUID4), name,
+    original_type null, color (hex), export_all_day (bool), export_time
+    (int seconds) and order_flag; `order_flag` omitted appends after the
+    highest active meal type.
+
+    Args:
+        name: display name (must not be empty).
+        color: hex colour like "#4A90D9" (default "#808080").
+        export_all_day: whether calendar export is an all-day event.
+        export_time: export time in whole seconds (default 0).
+        order_flag: optional display order; omitted uses the next free slot.
+    """
+    client = _client()
+    types = client.list_meal_types()
+    duplicates = planning.duplicate_named(types, name)
+    if duplicates:
+        return {
+            "error": "duplicate_meal_type_name",
+            "name": name,
+            "candidates": duplicates,
+        }
+    try:
+        record = planning.create_meal_type_record(
+            name=name,
+            color=color,
+            export_all_day=export_all_day,
+            export_time=export_time,
+            order_flag=(
+                planning.next_order_flag(types) if order_flag is None else order_flag
+            ),
+        )
+    except ValueError as exc:
+        return {"error": "invalid_meal_type", "detail": str(exc)}
+    client.save_meal_types([record])
+    return {"result": True, "meal_type": record}
+
+
+@mcp.tool()
+def update_meal_type(
+    uid: str,
+    name: str | None = None,
+    color: str | None = None,
+    export_all_day: bool | None = None,
+    export_time: int | None = None,
+    order_flag: int | None = None,
+) -> dict:
+    """Edit ONE custom meal type by uid and return the changed meal type.
+
+    Only the supplied fields change; every other field of the live record
+    stays as it is (uid, name, original_type, color, export_all_day,
+    export_time, order_flag). Built-in meal types (original_type 0-3) cannot
+    be edited: the call returns builtin_meal_type and writes nothing. `uid`
+    may also be a name that matches exactly one active meal type
+    (case-insensitive, unique prefix accepted); an unknown type returns
+    unknown_meal_type with available names and an ambiguous one returns
+    ambiguous_meal_type with candidates and available names, both writing
+    nothing. A new name that duplicates another active meal type returns
+    duplicate_meal_type_name with candidates and changes nothing.
+
+    Args:
+        uid: the meal-type uid from list_meal_types (or a unique name).
+        name: new name (must not be empty).
+        color: new hex colour like "#4A90D9".
+        export_all_day: whether calendar export is an all-day event.
+        export_time: export time in whole seconds (non-negative).
+        order_flag: new display order.
+    """
+    client = _client()
+    types = client.list_meal_types()
+    target, error = _meal_type_target(types, uid)
+    if error is not None:
+        return error
+    if planning.is_builtin_meal_type(target):
+        return _builtin_meal_type_error(target)
+    if (
+        name is None
+        and color is None
+        and export_all_day is None
+        and export_time is None
+        and order_flag is None
+    ):
+        return {
+            "error": "no_changes",
+            "detail": "update_meal_type needs at least one field to change",
+        }
+    fields: dict = {}
+    if name is not None:
+        if not name.strip():
+            return {
+                "error": "invalid_meal_type",
+                "detail": "meal type name must not be empty",
+            }
+        duplicates = planning.duplicate_named(
+            types, name, exclude_uid=str(target.get("uid"))
+        )
+        if duplicates:
+            return {
+                "error": "duplicate_meal_type_name",
+                "name": name,
+                "candidates": duplicates,
+            }
+        fields["name"] = name.strip()
+    if color is not None:
+        try:
+            fields["color"] = planning.normalize_meal_type_color(color)
+        except ValueError as exc:
+            return {"error": "invalid_meal_type", "detail": str(exc)}
+    if export_all_day is not None:
+        if not isinstance(export_all_day, bool):
+            return {
+                "error": "invalid_meal_type",
+                "detail": "export_all_day must be true or false",
+            }
+        fields["export_all_day"] = export_all_day
+    if export_time is not None:
+        if (
+            isinstance(export_time, bool)
+            or not isinstance(export_time, int)
+            or export_time < 0
+        ):
+            return {
+                "error": "invalid_meal_type",
+                "detail": (
+                    "export_time must be a non-negative whole number of seconds"
+                ),
+            }
+        fields["export_time"] = export_time
+    if order_flag is not None:
+        fields["order_flag"] = order_flag
+    record = planning.update_record(target, **fields)
+    client.save_meal_types([record])
+    return {"result": True, "meal_type": record}
+
+
+@mcp.tool()
+def delete_meal_type(uid: str) -> dict:
+    """Delete ONE custom meal type by uid (soft delete) and return it.
+
+    Built-in meal types (original_type 0-3) cannot be deleted: the call
+    returns builtin_meal_type and writes nothing. A custom type's full record
+    is re-POSTed with ``deleted: true``. An unknown type returns
+    unknown_meal_type with available names; an ambiguous name returns
+    ambiguous_meal_type with candidates and available names; both write
+    nothing.
+
+    Deleting a meal type does not rewrite meal-plan entries or saved-menu
+    items that reference its type_uid: those records keep their type_uid text
+    until edited. There is no bulk delete.
+    """
+    client = _client()
+    types = client.list_meal_types()
+    target, error = _meal_type_target(types, uid)
+    if error is not None:
+        return error
+    if planning.is_builtin_meal_type(target):
+        return _builtin_meal_type_error(target)
+    record = planning.mark_deleted(target)
+    client.save_meal_types([record])
+    return {"result": True, "meal_type": record}
 
 
 def main() -> None:
