@@ -181,8 +181,9 @@ def list_pantry_items(include_out_of_stock: bool = False) -> list[dict]:
     Live records carry uid, ingredient, quantity, aisle, aisle_uid,
     in_stock, has_expiration, expiration_date, purchase_date, location_uid
     and notes. There is no `name` field: `ingredient` is the item name and
-    the lower-case shopping key. Read-only — Paprika exposes no pantry write
-    path here, and this server never edits inventory.
+    the lower-case shopping key. Soft-deleted items are excluded. Edit one
+    item with update_pantry_item by uid, create one with create_pantry_item,
+    or remove one with delete_pantry_item.
 
     Args:
         include_out_of_stock: Include items marked not in stock when true.
@@ -1233,6 +1234,171 @@ def delete_category(uid: str) -> dict:
     record = planning.mark_deleted(existing)
     client.save_categories([record])
     return {"result": True, "category": record}
+
+
+# --- pantry writes ---
+# The pantry write endpoint is documented upstream (`/v2/sync/pantry/`) but
+# has not been live-probed on this account yet; the deploy lane synthetic-
+# probes it. The record is replaced whole, so updates merge into the live
+# 11-key record and a delete re-POSTs the full record with deleted: true.
+
+@mcp.tool()
+def create_pantry_item(
+    ingredient: str,
+    quantity: str = "",
+    aisle: str = "",
+    purchase_date: str | None = None,
+) -> dict:
+    """Create ONE pantry item and return it.
+
+    Sends Paprika's documented pantry create subset: uid (uppercase UUID4),
+    ingredient, quantity, aisle, purchase_date ("YYYY-MM-DD 00:00:00"),
+    expiration_date (null) and in_stock (true). `ingredient` is the item name
+    and the lower-case shopping key and must not be empty. `purchase_date` is
+    a YYYY-MM-DD date; omitted uses today. The remaining live fields
+    (aisle_uid, has_expiration, location_uid, notes, ...) can be set later
+    with update_pantry_item, which merges into the live record.
+
+    The pantry write endpoint is documented upstream but has not been
+    live-probed on this account yet; a refused write returns the error.
+    """
+    try:
+        record = planning.create_pantry_item_record(
+            ingredient=ingredient,
+            quantity=quantity,
+            aisle=aisle,
+            purchase_date=purchase_date,
+        )
+    except ValueError as exc:
+        return {"error": "invalid_pantry_item", "detail": str(exc)}
+    client = _client()
+    client.save_pantry_items([record])
+    return {"result": True, "pantry_item": record}
+
+
+@mcp.tool()
+def update_pantry_item(
+    uid: str,
+    ingredient: str | None = None,
+    quantity: str | None = None,
+    aisle: str | None = None,
+    in_stock: bool | None = None,
+    has_expiration: bool | None = None,
+    expiration_date: str | None = None,
+    purchase_date: str | None = None,
+    location_uid: str | None = None,
+    notes: str | None = None,
+) -> dict:
+    """Edit ONE pantry item by uid and return the changed item.
+
+    Only the fields you pass change; every other field of the 11-key live
+    record stays as it is (aisle, aisle_uid, expiration_date, has_expiration,
+    in_stock, ingredient, location_uid, notes, purchase_date, quantity, uid).
+    An empty string clears a text field. The date fields (purchase_date,
+    expiration_date) accept YYYY-MM-DD and are stored as "YYYY-MM-DD 00:00:00";
+    an empty string clears the date to "". Changing `aisle` edits the text
+    only; the stored aisle_uid is left as it is.
+
+    An unknown uid, or an item that was already deleted, returns not_found
+    and writes nothing. An edit naming no field returns no_changes. There is
+    no bulk update and no update by name. The pantry write endpoint is
+    documented upstream but has not been live-probed on this account yet.
+
+    Args:
+        uid: the item uid from list_pantry_items.
+        ingredient: new item name / shopping key (must not be empty).
+        quantity: new quantity text.
+        aisle: new aisle text.
+        in_stock: true when the item is on hand, false when it ran out.
+        has_expiration: whether the item expires.
+        expiration_date: YYYY-MM-DD, or "" to clear.
+        purchase_date: YYYY-MM-DD, or "" to clear.
+        location_uid: new storage-location uid.
+        notes: new notes text.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(
+            planning.active(client.list_pantry_items()), uid, "pantry item"
+        )
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    if (
+        ingredient is None
+        and quantity is None
+        and aisle is None
+        and in_stock is None
+        and has_expiration is None
+        and expiration_date is None
+        and purchase_date is None
+        and location_uid is None
+        and notes is None
+    ):
+        return {
+            "error": "no_changes",
+            "detail": "update_pantry_item needs at least one field to change",
+        }
+    fields: dict = {}
+    if ingredient is not None:
+        if not ingredient.strip():
+            return {
+                "error": "invalid_pantry_item",
+                "detail": "pantry ingredient must not be empty",
+            }
+        fields["ingredient"] = ingredient.strip()
+    if quantity is not None:
+        fields["quantity"] = quantity
+    if aisle is not None:
+        fields["aisle"] = aisle.strip()
+    if in_stock is not None:
+        fields["in_stock"] = in_stock
+    if has_expiration is not None:
+        fields["has_expiration"] = has_expiration
+    for name, value in (
+        ("expiration_date", expiration_date),
+        ("purchase_date", purchase_date),
+    ):
+        if value is not None:
+            text = str(value).strip()
+            if text:
+                try:
+                    fields[name] = planning.pantry_timestamp(text)
+                except ValueError as exc:
+                    return {"error": "invalid_pantry_item", "detail": str(exc)}
+            else:
+                fields[name] = ""
+    if location_uid is not None:
+        fields["location_uid"] = location_uid
+    if notes is not None:
+        fields["notes"] = notes
+    record = planning.update_record(existing, **fields)
+    client.save_pantry_items([record])
+    return {"result": True, "pantry_item": record}
+
+
+@mcp.tool()
+def delete_pantry_item(uid: str) -> dict:
+    """Delete ONE pantry item by uid (soft delete) and return it.
+
+    Paprika has no true DELETE endpoint for pantry items: the item's full
+    record is re-POSTed with ``deleted: true``, which removes it from
+    list_pantry_items and from sync reads. An unknown uid, or an item that was
+    already deleted, returns not_found and writes nothing. There is no bulk
+    delete.
+
+    The pantry write endpoint is documented upstream but has not been
+    live-probed on this account yet.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(
+            planning.active(client.list_pantry_items()), uid, "pantry item"
+        )
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    record = planning.mark_deleted(existing)
+    client.save_pantry_items([record])
+    return {"result": True, "pantry_item": record}
 
 
 def main() -> None:

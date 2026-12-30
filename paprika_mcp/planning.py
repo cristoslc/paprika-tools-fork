@@ -303,6 +303,44 @@ def parent_would_cycle(categories: list[dict], uid: str, parent_uid: str) -> boo
     return False
 
 
+def pantry_timestamp(value: str) -> str:
+    """Format a YYYY-MM-DD date as Paprika's 'YYYY-MM-DD 00:00:00' stamp."""
+    return f"{parse_date(value).isoformat()} 00:00:00"
+
+
+def create_pantry_item_record(
+    *,
+    ingredient: str,
+    quantity: str = "",
+    aisle: str = "",
+    purchase_date: str | None = None,
+) -> dict:
+    """Build a new pantry record with Paprika's documented create subset.
+
+    The live pantry record has eleven keys, but a create sends only the
+    documented subset — uid, ingredient, quantity, aisle, purchase_date
+    ("YYYY-MM-DD 00:00:00"), expiration_date (null) and in_stock (true).
+    An update merges into the live record through update_record, so the keys
+    a create never sends (aisle_uid, has_expiration, location_uid, notes)
+    survive on edit. ``purchase_date`` omitted means today.
+    """
+    if not ingredient.strip():
+        raise ValueError("pantry ingredient must not be empty")
+    if purchase_date is None or not str(purchase_date).strip():
+        purchase = pantry_timestamp(Date.today().isoformat())
+    else:
+        purchase = pantry_timestamp(str(purchase_date))
+    return {
+        "uid": new_uid(),
+        "ingredient": ingredient.strip(),
+        "quantity": quantity,
+        "aisle": aisle.strip(),
+        "purchase_date": purchase,
+        "expiration_date": None,
+        "in_stock": True,
+    }
+
+
 def create_grocery_list_record(
     *,
     name: str,
