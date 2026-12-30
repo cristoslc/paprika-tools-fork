@@ -346,6 +346,9 @@ def update_grocery_record(
     ingredient: str | None = None,
     order_flag: int | None = None,
     separate: bool | None = None,
+    list_uid: str | None = None,
+    recipe_uid: object = UNSET,
+    recipe: object = UNSET,
 ) -> dict:
     """Return the full replacement grocery record with only the requested changes.
 
@@ -355,10 +358,13 @@ def update_grocery_record(
     separate, uid), and rebuilding the record from constants instead would
     erase the ones a create never sends (``aisle_uid``, ``recipe``).
 
-    A field left as None is untouched. An empty string clears a text field,
-    and False is a value for ``purchased`` and ``separate``, not an absence.
-    The ``deleted`` key is neither added nor removed: this is an edit, not a
-    delete.
+    A field left as None (or, for the recipe reference pair, as UNSET) is
+    untouched. An empty string clears a text field, and False is a value for
+    ``purchased`` and ``separate``, not an absence. Moving an item between
+    lists is a ``list_uid`` edit; linking or clearing its recipe is the
+    ``recipe_uid``/``recipe`` pair (both written together by the server, both
+    None when clearing). The ``deleted`` key is neither added nor removed:
+    this is an edit, not a delete.
     """
     if name is not None and not name.strip():
         raise ValueError("grocery item name must not be empty")
@@ -380,4 +386,10 @@ def update_grocery_record(
         record["order_flag"] = order_flag
     if separate is not None:
         record["separate"] = separate
+    if list_uid is not None:
+        record["list_uid"] = list_uid
+    if recipe_uid is not UNSET:
+        record["recipe_uid"] = recipe_uid
+    if recipe is not UNSET:
+        record["recipe"] = recipe
     return record

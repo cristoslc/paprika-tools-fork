@@ -664,14 +664,18 @@ def update_grocery_item(
     ingredient: str | None = None,
     order_flag: int | None = None,
     separate: bool | None = None,
+    list_uid: str | None = None,
+    recipe_uid: str | None = None,
+    clear_recipe: bool = False,
 ) -> dict:
     """Edit ONE grocery item by uid and return the changed item.
 
     Only the fields you pass change; every other field stays exactly as it is,
-    including the item's list, its recipe link, its ingredient text and whether
-    it is already checked off. An empty string clears a text field (``quantity=""``
-    clears the quantity), and ``purchased=False`` or ``separate=False`` sets that
-    field to false rather than leaving it alone.
+    including the item's list unless ``list_uid`` is passed, its recipe link
+    unless ``recipe_uid``/``clear_recipe`` is passed, its ingredient text and
+    whether it is already checked off. An empty string clears a text field
+    (``quantity=""`` clears the quantity), and ``purchased=False`` or
+    ``separate=False`` sets that field to false rather than leaving it alone.
 
     Args:
         uid: the item's uid from list_grocery_items.
@@ -685,11 +689,23 @@ def update_grocery_item(
         ingredient: new ingredient text (the pantry-matching key).
         order_flag: new display order within the list.
         separate: whether the item is its own line rather than part of a group.
+        list_uid: move the item to another grocery list. The target must be an
+            active list from list_grocery_lists; moving is a list_uid edit
+            because Paprika has no native move operation. Every other field
+            survives the move.
+        recipe_uid: link an active recipe from the recipe library. The record's
+            recipe_uid is set to the recipe's uid and recipe to its name; the
+            recipe itself is never modified.
+        clear_recipe: true to remove the recipe link (both recipe_uid and
+            recipe become null). Takes precedence over recipe_uid if both are
+            passed.
 
     An unknown uid, or an item that has been deleted, returns not_found and
-    changes nothing. There is no bulk update and no update by name: ask for the
-    uid from list_grocery_items first. To remove an item from the list, use
-    delete_grocery_item(uid).
+    changes nothing. An unknown or deleted list_uid returns not_found; a recipe
+    that cannot be looked up returns recipe_lookup_failed and a trashed recipe
+    returns recipe_not_found, both writing nothing. There is no bulk update and
+    no update by name: ask for the uid from list_grocery_items first. To remove
+    an item from the list, use delete_grocery_item(uid).
     """
     client = _client()
     try:
@@ -707,11 +723,24 @@ def update_grocery_item(
         "order_flag": order_flag,
         "separate": separate,
     }
-    if aisle is None and all(value is None for value in changes.values()):
+    has_recipe_change = clear_recipe or bool(str(recipe_uid or "").strip())
+    if (
+        aisle is None
+        and list_uid is None
+        and all(value is None for value in changes.values())
+        and not has_recipe_change
+    ):
         return {
             "error": "no_changes",
             "detail": "update_grocery_item needs at least one field to change",
         }
+    if list_uid is not None:
+        try:
+            planning.find_by_uid(
+                planning.active(client.list_grocery_lists()), list_uid, "grocery list"
+            )
+        except ValueError as exc:
+            return {"error": "not_found", "detail": str(exc)}
     aisle_text: str | None = None
     aisle_uid = ""
     if aisle is not None:
@@ -720,9 +749,26 @@ def update_grocery_item(
             aisle_text, aisle_uid = planning.normalize_aisle(
                 client.list_grocery_aisles(), aisle_text
             )
+    new_recipe_uid: object = planning.UNSET
+    new_recipe: object = planning.UNSET
+    if clear_recipe:
+        new_recipe_uid = None
+        new_recipe = None
+    elif str(recipe_uid or "").strip():
+        recipe, error = _recipe_for(client, recipe_uid)
+        if error is not None:
+            return error
+        new_recipe_uid = str(recipe.get("uid"))
+        new_recipe = str(recipe.get("name") or "") or None
     try:
         record = planning.update_grocery_record(
-            existing, aisle=aisle_text, aisle_uid=aisle_uid, **changes
+            existing,
+            aisle=aisle_text,
+            aisle_uid=aisle_uid,
+            list_uid=list_uid,
+            recipe_uid=new_recipe_uid,
+            recipe=new_recipe,
+            **changes,
         )
     except ValueError as exc:
         return {"error": "invalid_grocery_item", "detail": str(exc)}
