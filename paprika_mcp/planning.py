@@ -268,6 +268,41 @@ def next_order_flag(records: list[dict]) -> int:
     return max(flags, default=-1) + 1
 
 
+def create_category_record(
+    *, name: str, parent_uid: str | None = None, order_flag: int = 0
+) -> dict:
+    """Build a new recipe-category record (uid, name, order_flag, parent_uid)."""
+    if not name.strip():
+        raise ValueError("category name must not be empty")
+    return {
+        "uid": new_uid(),
+        "name": name.strip(),
+        "order_flag": order_flag,
+        "parent_uid": parent_uid or None,
+    }
+
+
+def parent_would_cycle(categories: list[dict], uid: str, parent_uid: str) -> bool:
+    """True when making ``parent_uid`` the parent of ``uid`` closes a cycle.
+
+    Walks the active parent chain upward from ``parent_uid``; finding ``uid``
+    on it means the new parent is the category itself or one of its
+    descendants. A deleted or unknown row ends the walk without a cycle (the
+    caller refuses orphan parents separately).
+    """
+    by_uid = {str(r.get("uid")): r for r in active(categories)}
+    seen: set[str] = set()
+    cursor: str | None = str(parent_uid)
+    while cursor and cursor not in seen:
+        if cursor == str(uid):
+            return True
+        seen.add(cursor)
+        row = by_uid.get(cursor)
+        raw_parent = row.get("parent_uid") if row else None
+        cursor = str(raw_parent) if raw_parent else None
+    return False
+
+
 def create_grocery_list_record(
     *,
     name: str,

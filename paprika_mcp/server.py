@@ -129,9 +129,10 @@ def list_categories() -> list[dict]:
     """List all recipe categories.
 
     Returns category uid, name, order_flag, and parent_uid (for nested categories).
-    Recipe objects reference categories by name, not UID.
+    Soft-deleted categories are excluded. Recipe objects reference categories by
+    name, not UID.
     """
-    return _client().list_categories()
+    return planning.active(_client().list_categories())
 
 
 @mcp.tool()
@@ -1064,6 +1065,174 @@ def delete_grocery_aisle(uid: str) -> dict:
     record = planning.mark_deleted(existing)
     client.save_grocery_aisles([record])
     return {"result": True, "grocery_aisle": record}
+
+
+# --- category writes ---
+
+def _category_parent(
+    categories: list[dict], uid: str | None, parent_uid: str | None
+) -> tuple[dict | None, dict | None]:
+    """Resolve an optional parent category; refuse unknown parents and cycles."""
+    if parent_uid is None or not str(parent_uid).strip():
+        return None, None
+    parent_text = str(parent_uid).strip()
+    try:
+        parent = planning.find_by_uid(
+            planning.active(categories), parent_text, "category"
+        )
+    except ValueError:
+        return None, {
+            "error": "unknown_parent",
+            "parent_uid": parent_text,
+            "detail": f"parent category '{parent_text}' not found",
+        }
+    parent_record_uid = str(parent.get("uid"))
+    if uid is not None and planning.parent_would_cycle(
+        categories, str(uid), parent_record_uid
+    ):
+        return None, {
+            "error": "invalid_parent",
+            "parent_uid": parent_text,
+            "detail": (
+                "a category cannot be its own parent or one of its descendants"
+            ),
+        }
+    return parent, None
+
+
+@mcp.tool()
+def create_category(
+    name: str,
+    parent_uid: str | None = None,
+    order_flag: int | None = None,
+) -> dict:
+    """Create ONE recipe category and return it.
+
+    A name that already exists among active categories (case-insensitive)
+    creates nothing and returns the existing candidates. `parent_uid` omitted
+    (or "") creates a top-level category; a parent that is unknown or deleted
+    is refused and creates nothing. `order_flag` omitted appends after the
+    highest active category.
+
+    Recipes keep their own category references: creating, renaming or deleting
+    a category here never rewrites a recipe.
+    """
+    client = _client()
+    categories = client.list_categories()
+    duplicates = planning.duplicate_named(categories, name)
+    if duplicates:
+        return {
+            "error": "duplicate_category_name",
+            "name": name,
+            "candidates": duplicates,
+        }
+    parent, error = _category_parent(categories, None, parent_uid)
+    if error is not None:
+        return error
+    try:
+        record = planning.create_category_record(
+            name=name,
+            parent_uid=str(parent.get("uid")) if parent is not None else None,
+            order_flag=(
+                planning.next_order_flag(categories) if order_flag is None else order_flag
+            ),
+        )
+    except ValueError as exc:
+        return {"error": "invalid_category", "detail": str(exc)}
+    client.save_categories([record])
+    return {"result": True, "category": record}
+
+
+@mcp.tool()
+def update_category(
+    uid: str,
+    name: str | None = None,
+    parent_uid: str | None = None,
+    order_flag: int | None = None,
+) -> dict:
+    """Edit ONE recipe category by uid and return the changed category.
+
+    Only the supplied fields change; every other field of the live record stays
+    as it is. A new name that already belongs to another active category
+    (case-insensitive) returns candidates and changes nothing. An empty
+    `parent_uid` ("") makes the category top-level; a parent that is the
+    category itself, one of its descendants, unknown or deleted is refused and
+    changes nothing. `order_flag` sets the display order.
+
+    Renaming a category does not rewrite recipe category references: recipes
+    keep the category name or UID text they already carry until edited
+    elsewhere (this server never writes recipes).
+
+    Args:
+        uid: the category uid from list_categories.
+        name: new category name (must not be empty).
+        parent_uid: new parent category uid; "" clears the parent.
+        order_flag: new display order.
+    """
+    client = _client()
+    categories = client.list_categories()
+    try:
+        existing = planning.find_by_uid(planning.active(categories), uid, "category")
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    if name is None and parent_uid is None and order_flag is None:
+        return {
+            "error": "no_changes",
+            "detail": "update_category needs at least one field to change",
+        }
+    fields: dict = {}
+    if name is not None:
+        if not name.strip():
+            return {
+                "error": "invalid_category",
+                "detail": "category name must not be empty",
+            }
+        duplicates = planning.duplicate_named(categories, name, exclude_uid=uid)
+        if duplicates:
+            return {
+                "error": "duplicate_category_name",
+                "name": name,
+                "candidates": duplicates,
+            }
+        fields["name"] = name.strip()
+    if parent_uid is not None:
+        if not str(parent_uid).strip():
+            fields["parent_uid"] = None
+        else:
+            parent, error = _category_parent(categories, str(uid), parent_uid)
+            if error is not None:
+                return error
+            fields["parent_uid"] = str(parent.get("uid")) if parent is not None else None
+    if order_flag is not None:
+        fields["order_flag"] = order_flag
+    record = planning.update_record(existing, **fields)
+    client.save_categories([record])
+    return {"result": True, "category": record}
+
+
+@mcp.tool()
+def delete_category(uid: str) -> dict:
+    """Delete ONE recipe category by uid (soft delete) and return it.
+
+    Paprika has no true DELETE endpoint for categories: the category's full
+    record is re-POSTed with ``deleted: true``, which removes it from
+    list_categories and from sync reads. An unknown uid, or a category that was
+    already deleted, returns not_found and writes nothing.
+
+    Deleting a category does not rewrite recipes or child categories: recipes
+    keep their category references and child categories keep their parent_uid
+    until edited. There is no bulk delete.
+    """
+    client = _client()
+    try:
+        existing = planning.find_by_uid(
+            planning.active(client.list_categories()), uid, "category"
+        )
+    except ValueError as exc:
+        return {"error": "not_found", "detail": str(exc)}
+    record = planning.mark_deleted(existing)
+    client.save_categories([record])
+    return {"result": True, "category": record}
 
 
 def main() -> None:
