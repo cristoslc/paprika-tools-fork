@@ -141,6 +141,27 @@ class PaprikaClient:
         payload = gzip.compress(json.dumps(items).encode("utf-8"))
         return self._request("POST", path, files={"data": ("data", payload)})
 
+    def _post_gzip_object(self, path: str, item: dict) -> dict:
+        """POST a gzip-compressed JSON object as Paprika multipart data."""
+        payload = gzip.compress(json.dumps(item).encode("utf-8"))
+        return self._request("POST", path, files={"data": ("data", payload)})
+
+    def save_collection(self, path: str, items: list[dict]) -> dict:
+        """Create, update or soft-delete full records in one collection.
+
+        Paprika replaces the whole record on every write, so each dict must
+        be a complete record (a soft delete is the full record with
+        ``deleted: True``). An empty list is a no-op and sends no request.
+        """
+        if not items:
+            return {"result": True}
+        response = self._post_gzip_array(path, items)
+        if response.get("result") is not True:
+            raise RuntimeError(
+                f"Paprika did not accept the collection change at {path}: {response!r}"
+            )
+        return response
+
     # --- Public API methods ---
 
     def get_sync_status(self) -> dict:
@@ -157,14 +178,40 @@ class PaprikaClient:
         kwargs = {} if timeout is None else {"timeout": timeout}
         return self._request("GET", f"/v2/sync/recipe/{uid}/", **kwargs)["result"]
 
+    def save_recipe(self, recipe: dict) -> dict:
+        """Create, update or trash ONE recipe using the per-uid endpoint.
+
+        Paprika's sync API has no bulk recipe write (POST /v2/sync/recipes/
+        returns 500): the full recipe object (not an array) is gzipped and
+        POSTed to ``/v2/sync/recipe/<uid>/``. Every field is required —
+        Paprika replaces the whole recipe.
+        """
+        uid = str(recipe.get("uid") or "").strip()
+        if not uid:
+            raise ValueError("recipe record must carry a non-empty uid")
+        response = self._post_gzip_object(f"/v2/sync/recipe/{uid}/", recipe)
+        if response.get("result") is not True:
+            raise RuntimeError(
+                f"Paprika did not accept the recipe change: {response!r}"
+            )
+        return response
+
     def list_categories(self, timeout: float | None = None) -> list:
         """Return all recipe categories."""
         kwargs = {} if timeout is None else {"timeout": timeout}
         return self._request("GET", "/v2/sync/categories/", **kwargs)["result"]
 
+    def save_categories(self, items: list[dict]) -> dict:
+        """Create, update or soft-delete recipe categories (full records)."""
+        return self.save_collection("/v2/sync/categories/", items)
+
     def list_grocery_lists(self) -> list:
         """Return all grocery lists."""
         return self._request("GET", "/v2/sync/grocerylists/")["result"]
+
+    def save_grocery_lists(self, lists: list[dict]) -> dict:
+        """Create, update or soft-delete grocery lists (full records)."""
+        return self.save_collection("/v2/sync/grocerylists/", lists)
 
     def list_grocery_items(self) -> list:
         """Return all grocery items across all lists."""
@@ -174,18 +221,32 @@ class PaprikaClient:
         """Return the account's aisle table (uid, name, order_flag)."""
         return self._request("GET", "/v2/sync/groceryaisles/")["result"]
 
+    def save_grocery_aisles(self, aisles: list[dict]) -> dict:
+        """Create, update or soft-delete grocery aisles (full records)."""
+        return self.save_collection("/v2/sync/groceryaisles/", aisles)
+
+    def list_pantry_items(self) -> list:
+        """Return the account's pantry inventory items.
+
+        Live records (measured 2026-12-28, 14 items) carry uid, ingredient,
+        quantity, aisle, aisle_uid, in_stock, has_expiration,
+        expiration_date, purchase_date, location_uid and notes. There is no
+        name, purchased or order_flag field, whatever the upstream
+        openapi.yaml PantryItem schema says; `ingredient` is the item name.
+        """
+        return self._request("GET", "/v2/sync/pantry/")["result"]
+
+    def save_pantry_items(self, items: list[dict]) -> dict:
+        """Create, update or soft-delete pantry items (full records)."""
+        return self.save_collection("/v2/sync/pantry/", items)
+
     def save_grocery_items(self, items: list[dict]) -> dict:
         """Create, update or soft-delete grocery items (full records).
 
         Each dict must be a complete record: Paprika replaces the whole entry.
         Set ``deleted: True`` to remove it from the list.
         """
-        if not items:
-            return {"result": True}
-        response = self._post_gzip_array("/v2/sync/groceries/", items)
-        if response.get("result") is not True:
-            raise RuntimeError(f"Paprika did not accept the grocery change: {response!r}")
-        return response
+        return self.save_collection("/v2/sync/groceries/", items)
 
     def list_meal_plans(self) -> list:
         """Return all meal plan entries."""
@@ -195,18 +256,17 @@ class PaprikaClient:
         """Return the account's meal types (built-in and custom)."""
         return self._request("GET", "/v2/sync/mealtypes/")["result"]
 
+    def save_meal_types(self, types: list[dict]) -> dict:
+        """Create, update or soft-delete meal types (full records)."""
+        return self.save_collection("/v2/sync/mealtypes/", types)
+
     def save_meal_plans(self, meals: list[dict]) -> dict:
         """Create, update or soft-delete meal plan entries.
 
         Each dict must be a complete record: Paprika replaces the whole entry.
         Set ``deleted: True`` to remove it from the plan.
         """
-        if not meals:
-            return {"result": True}
-        response = self._post_gzip_array("/v2/sync/meals/", meals)
-        if response.get("result") is not True:
-            raise RuntimeError(f"Paprika did not accept the meal plan change: {response!r}")
-        return response
+        return self.save_collection("/v2/sync/meals/", meals)
 
     def list_menus(self) -> list:
         """Return all saved menus."""
@@ -214,12 +274,7 @@ class PaprikaClient:
 
     def save_menus(self, menus: list[dict]) -> dict:
         """Create, update or soft-delete saved menus (full records)."""
-        if not menus:
-            return {"result": True}
-        response = self._post_gzip_array("/v2/sync/menus/", menus)
-        if response.get("result") is not True:
-            raise RuntimeError(f"Paprika did not accept the menu change: {response!r}")
-        return response
+        return self.save_collection("/v2/sync/menus/", menus)
 
     def list_menu_items(self) -> list:
         """Return all items across all saved menus."""
@@ -227,12 +282,7 @@ class PaprikaClient:
 
     def save_menu_items(self, items: list[dict]) -> dict:
         """Create, update or soft-delete saved-menu items (full records)."""
-        if not items:
-            return {"result": True}
-        response = self._post_gzip_array("/v2/sync/menuitems/", items)
-        if response.get("result") is not True:
-            raise RuntimeError(f"Paprika did not accept the menu item change: {response!r}")
-        return response
+        return self.save_collection("/v2/sync/menuitems/", items)
 
     def create_menu(
         self,

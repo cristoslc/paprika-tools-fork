@@ -163,6 +163,27 @@ def list_grocery_items(list_uid: str, include_checked: bool = False) -> list[dic
 
 
 @mcp.tool()
+def list_pantry_items(include_out_of_stock: bool = False) -> list[dict]:
+    """List the household's pantry inventory: what is already at home.
+
+    Live records carry uid, ingredient, quantity, aisle, aisle_uid,
+    in_stock, has_expiration, expiration_date, purchase_date, location_uid
+    and notes. There is no `name` field: `ingredient` is the item name and
+    the lower-case shopping key. Read-only — Paprika exposes no pantry write
+    path here, and this server never edits inventory.
+
+    Args:
+        include_out_of_stock: Include items marked not in stock when true.
+            An item whose record omits in_stock is listed, because a missing
+            flag is unknown state rather than an out-of-stock claim.
+    """
+    items = planning.active(_client().list_pantry_items())
+    if not include_out_of_stock:
+        items = [item for item in items if item.get("in_stock", True)]
+    return items
+
+
+@mcp.tool()
 def list_meal_plans(start_date: str | None = None, end_date: str | None = None) -> list[dict]:
     """List meal plan entries, optionally filtered by date range.
 

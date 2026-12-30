@@ -244,6 +244,19 @@ def mark_deleted(record: dict) -> dict:
     return deleted
 
 
+def update_record(existing: dict, **fields) -> dict:
+    """Return a full replacement record with only the named fields changed.
+
+    Paprika replaces the whole record on every write, so an edit starts from
+    the live record and keeps every key the caller did not name. The
+    ``deleted`` key is neither added nor removed: this is an edit, not a
+    delete. Callers validate field values before calling.
+    """
+    record = dict(existing)
+    record.update(fields)
+    return record
+
+
 def duplicate_named(
     records: list[dict], name: str, *, exclude_uid: str | None = None
 ) -> list[dict]:
