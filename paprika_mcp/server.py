@@ -315,9 +315,11 @@ def list_meal_types() -> list[dict]:
     """List the account's meal types (Breakfast, Lunch, Dinner, Snacks, custom).
 
     Soft-deleted meal types are excluded. Use the `name` as the meal_type
-    argument of the meal-plan write tools. Built-in types carry original_type
-    0-3 and cannot be edited or deleted; custom meal types (original_type null)
-    can be changed with update_meal_type or removed with delete_meal_type.
+    argument of the meal-plan write tools. The four built-in types are
+    identified by their fixed built-in uids and cannot be edited or deleted;
+    custom meal types (including ones Paprika stores with original_type 0 or
+    null) can be changed with update_meal_type or removed with
+    delete_meal_type.
     """
     return planning.active(_client().list_meal_types())
 
@@ -1685,8 +1687,9 @@ def _builtin_meal_type_error(target: dict) -> dict:
             "original_type": original,
         },
         "detail": (
-            f"'{name}' is a built-in meal type (original_type {original}); "
-            "built-in meal types cannot be edited or deleted"
+            f"'{name}' is a built-in meal type (uid {target.get('uid')}, "
+            f"original_type {original}); built-in meal types cannot be edited "
+            "or deleted"
         ),
     }
 
@@ -1703,11 +1706,12 @@ def create_meal_type(
 
     A name that already exists among active meal types (case-insensitive)
     creates nothing and returns the existing candidates, because a duplicate
-    name would make later meal-type lookups ambiguous. Built-in meal types
-    (original_type 0-3) live in the account already and cannot be recreated
-    here. The created custom type carries uid (uppercase UUID4), name,
-    original_type null, color (hex), export_all_day (bool), export_time
-    (int seconds) and order_flag; `order_flag` omitted appends after the
+    name would make later meal-type lookups ambiguous. The four built-in meal
+    types (fixed built-in uids) live in the account already and cannot be
+    recreated here. The created custom type carries uid (uppercase UUID4),
+    name, original_type null, color (hex), export_all_day (bool), export_time
+    (int seconds) and order_flag; Paprika may store the created type's
+    original_type as 0 after the POST; `order_flag` omitted appends after the
     highest active meal type.
 
     Args:
@@ -1755,8 +1759,10 @@ def update_meal_type(
 
     Only the supplied fields change; every other field of the live record
     stays as it is (uid, name, original_type, color, export_all_day,
-    export_time, order_flag). Built-in meal types (original_type 0-3) cannot
-    be edited: the call returns builtin_meal_type and writes nothing. `uid`
+    export_time, order_flag). Built-in meal types (identified by their fixed
+    built-in uids) cannot be edited: the call returns builtin_meal_type and
+    writes nothing; custom types with original_type 0 or null are editable.
+    `uid`
     may also be a name that matches exactly one active meal type
     (case-insensitive, unique prefix accepted); an unknown type returns
     unknown_meal_type with available names and an ambiguous one returns
@@ -1843,9 +1849,10 @@ def update_meal_type(
 def delete_meal_type(uid: str) -> dict:
     """Delete ONE custom meal type by uid (soft delete) and return it.
 
-    Built-in meal types (original_type 0-3) cannot be deleted: the call
-    returns builtin_meal_type and writes nothing. A custom type's full record
-    is re-POSTed with ``deleted: true``. An unknown type returns
+    Built-in meal types (identified by their fixed built-in uids) cannot be
+    deleted: the call returns builtin_meal_type and writes nothing; custom
+    types with original_type 0 or null can be deleted. A custom type's full
+    record is re-POSTed with ``deleted: true``. An unknown type returns
     unknown_meal_type with available names; an ambiguous name returns
     ambiguous_meal_type with candidates and available names; both write
     nothing.

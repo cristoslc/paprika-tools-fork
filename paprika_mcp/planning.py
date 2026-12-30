@@ -21,6 +21,18 @@ from uuid import uuid4
 
 MEAL_TYPES = {0: "Breakfast", 1: "Lunch", 2: "Dinner", 3: "Snack"}
 BUILTIN_MEAL_TYPE_ORIGINALS = (0, 1, 2, 3)
+# The four built-in meal types are identified by their fixed uids, not by
+# original_type: Paprika accepts a posted custom type's original_type null
+# and stores it as 0, so original_type 0 cannot distinguish a custom type
+# from Breakfast. Each built-in uid is the uppercase SHA-256 hex digest of
+# its standard name (Breakfast, Lunch, Dinner, Snacks), verified against the
+# live account's built-in records.
+BUILTIN_MEAL_TYPE_UIDS = frozenset({
+    "913D33C7FD39DB8C8C4514669B011F617D911345592CC77B309B812667959720",
+    "74B7DE10D8791D7B501CB5DC41365994F2CC80227B7CE5CB2548E24AF26DC939",
+    "216713D08860CFA0D9787EA5C6CEBC8A8F5B73777F91C904853AC234BB9DF642",
+    "CAE5ADDAAB3EAE7D474EC14086EB0429CAE123F3E5865BDF4879183A7D444BE1",
+})
 _HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 UNSET = object()
 
@@ -113,17 +125,16 @@ def meal_type_label(meal: dict, names_by_uid: dict[str, str]) -> str:
 
 
 def is_builtin_meal_type(record: dict) -> bool:
-    """True for the four built-in meal types (original_type 0-3).
+    """True for the four built-in meal types, identified by their fixed uid.
 
-    Built-ins are named by the app and cannot be edited or deleted here;
-    custom types carry ``original_type: None`` and may be changed.
+    Built-ins are named by the app and cannot be edited or deleted here.
+    ``original_type`` alone is not a discriminator: Paprika stores a custom
+    type's ``original_type`` as null or normalizes it to 0, so a custom type
+    with ``original_type`` 0 or None is editable and deletable. The fixed
+    built-in uids are the discriminator.
     """
-    original = record.get("original_type")
-    return (
-        isinstance(original, int)
-        and not isinstance(original, bool)
-        and original in BUILTIN_MEAL_TYPE_ORIGINALS
-    )
+    uid = record.get("uid")
+    return isinstance(uid, str) and uid.strip().upper() in BUILTIN_MEAL_TYPE_UIDS
 
 
 def normalize_meal_type_color(color: str) -> str:
@@ -146,7 +157,8 @@ def create_meal_type_record(
 
     Custom types carry uid, name, original_type (None), color (hex),
     export_all_day (bool), export_time (int seconds) and order_flag. The four
-    built-in types use original_type 0-3 and are never built here.
+    built-in types have fixed built-in uids and are never built here. Paprika
+    may store the posted original_type null of a new custom type as 0.
     """
     if not name.strip():
         raise ValueError("meal type name must not be empty")
